@@ -13,7 +13,7 @@ examples_en:
   - "Analyze this tender document and list the disqualification risks"
   - "Turn the scoring criteria and eligibility thresholds into tables"
   - "Plan the bid response outline for this project"
-version: 2.7.1
+version: 2.7.2
 author: 灵燕智能
 ---
 
@@ -103,7 +103,8 @@ author: 灵燕智能
    `python3 tender-writing/scripts/check_writing.py --outline`
    对账（悬空/未引用来源 ID）。
 4. **G3 门（评审台首建）**：先起服务
-   `python3 tender-review/scripts/serve_review.py --work work`，再跑
+   `python3 tender-review/scripts/serve_review.py --work work`（用宿主的后台任务
+   机制在单独一次工具调用里起），下一次工具调用再跑
    `python3 tender-review/scripts/build_review.py --work work`（不带
    `--pages report`）取回显的 [交付链接]（带 `?v=`），打开目录 tab 停轮等确认；
    用户改目录落盘后按增量走查回流（页面规程见

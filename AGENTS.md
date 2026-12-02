@@ -20,8 +20,9 @@
   `CHANGELOG.md`（版本史）；`上架指南.md`/`上架指引.docx`/`商品文案.md`/`提审说明.md` 为
   内部运营材料（gitignored，不随开源仓库分发）
 - `tests/` — `engine_smoke.py`（docx_toolkit 引擎回归电池，入库版，合成夹具运行时生成；
-  每条缺陷先写成失败用例再修）、`review_smoke.py`（评审台服务生命周期电池 R01–R09，
-  跨平台零第三方依赖，守 Windows 探活/关停语义）、`sanitize_smoke.py`（文档脱敏引擎电池
+  每条缺陷先写成失败用例再修）、`review_smoke.py`（评审台服务生命周期电池 R01–R16，
+  跨平台零第三方依赖，守 Windows 探活/关停语义与交付链接探活）、`sanitize_smoke.py`
+  （文档脱敏引擎电池
   S01–S19，零第三方依赖合成夹具；PDF 用例缺 pypdf 记失败不跳过；S11 断言 strip_metadata
   的 `_find_soffice` 与 docx_toolkit 同口径）、`material_smoke.py`（公司资料库电池
   M01–M12；登记目录一律指临时目录，真机登记目录不进电池）、`chain_smoke.py`（写作主链路
@@ -71,8 +72,8 @@ python3 tests/engine_smoke.py        # 引擎回归电池 E01–E112（内容保
                                      #   纸面字号与拆图/字体文件三平台/mermaidx 真渲染缺了记失败/图注编号与引用对账/
                                      #   image 三态宽度/版式派生/出图防呆/甘特分层纸面字号回归））；
                                      #   改 docx_toolkit 前先补失败用例；E24/E29/E34/E63/E76h 靠 LibreOffice，缺了记失败不跳过
-python3 tests/review_smoke.py        # 评审台服务生命周期电池 R01–R09（零第三方依赖，跨平台）；
-                                     #   动 serve_review 的探活/关停前先补失败用例
+python3 tests/review_smoke.py        # 评审台服务生命周期电池 R01–R16（零第三方依赖，跨平台）；
+                                     #   动 serve_review 的探活/关停、build_review 的交付链接回显前先补失败用例
 python3 tests/sanitize_smoke.py      # 文档脱敏引擎电池 S01–S19（零第三方依赖合成夹具；PDF 用例缺
                                      #   pypdf 记失败不跳过）；动 strip_metadata 前先补失败用例
 python3 tests/material_smoke.py      # 公司资料库电池 M01–M12（登记目录一律指临时目录）；
@@ -409,7 +410,30 @@ python3 listing/build_package.py     # 发版打包：产出 out-zips/tender-wri
   serve.json 记的地址上应答 healthz 才结束——进程号会被别的程序复用（Windows 回收很快），
   对复用者发结束信号就是误杀。环回探活用不带代理的 opener（`urlopen` 缺省读系统代理，
   豁免名单没含 127.0.0.1 时活着的服务会被判「未运行」）。动它之前先看
-  `tests/review_smoke.py`（R01–R09）。
+  `tests/review_smoke.py`（R01–R16）。
+- **交付链接回显前先探活，服务要活过起它的那次工具调用**（2026-12-02 WorkBuddy 真机：
+  `build_review` 只读 serve.json 拼地址、不验服务在不在；无服务时它回显「要在线直链先跑
+  serve_review.py 起服务，再重跑本命令」却没说怎么起，模型 4 秒后用 `( … & )` 起服务、
+  `sleep 2` 后在同一次工具调用里重跑 build_review 拿到直链。WorkBuddy 每次工具调用一个
+  伪终端、一个进程组，调用结束 `kill(-pgid)` 整组清掉——sandbox-cli 的字串与沙箱日志
+  时序坐实（08:45:06.000 shell 退出后紧跟 kill 成功）——脱离出去的服务被带走，链接是
+  死链）：`serve_review.live_base(work)` 是 start 复用判定／`--status` 的存活判定（进程
+  在 + healthz 应答 + 记录属于本工作目录——复制工作区会把 serve.json 一起带走，改前
+  会把别的项目的服务拼成本工作区的链接），返回 (基址, "") 或 ("", none／dead／foreign)；
+  `link_base(work)` 在其上多一道 `_same_tool_call`（服务与本进程同进程组、且该组是本会话
+  控制终端 `/dev/tty` 的前台组 → samecall），只给 build_review 的交付链接用——同一次调用
+  里脱离出来的服务，在按组清的宿主上活不到用户点链接。没有控制终端的宿主（ZCode 走
+  管道、每次调用独立会话、不按组清，实测 `( … & )` 活得过调用）不满足条件、照常给链接；
+  Windows 无 getpgid／tcgetpgrp 不判。给不了直链时 build_review 只给静态路径或不可用
+  提示并带起法（`_SERVE_HOWTO`：serve_review 是前台常驻进程，由宿主的后台任务机制在
+  单独一次工具调用里起，取链接的 build_review 放到下一次工具调用）——没起过那条邀请
+  也要带起法，它是事故起点。nohup 在 WorkBuddy 的死活没测过，文档不点名它。
+  **成因写进代码与文档前先实测**：这次两处把推断写成了事实（「终端挂断发 SIGHUP」被
+  pty 复现否定；「工具调用结束时回收」起初只是推断，后来才由日志与二进制字串坐实）。
+  复现手段：`review_smoke.py` R16 用 `pty.fork()` 起一条同形态命令（宿主清组那一步
+  本机复现不了，由用例 kill 代劳）；WorkBuddy 沙箱日志在
+  `~/.workbuddy/logs/sandbox/<日期>/sandbox_*_000.log`。build_review 惰性引 serve_review
+  前先把 `__main__` 登记成 `sys.modules["build_review"]`，否则会被当成模块再执行一遍。
 - **脚本回显是给模型读的**：docx_toolkit 缺省一行式报错（`TENDER_TRACEBACK=1` 才出完整栈）；
   九个脚本起手都对 stdout/stderr `reconfigure(errors="replace")`（中文 Windows 的 GBK
   管道下遇 emoji 会崩），新增脚本照做。

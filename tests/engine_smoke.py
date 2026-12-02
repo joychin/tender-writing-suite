@@ -185,6 +185,7 @@ import sys
 import tempfile
 import time
 import types
+import urllib.request
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -2640,12 +2641,40 @@ def br(work, *a):
     return r.returncode, (r.stdout + r.stderr).strip()
 
 
-def _fake_service(work, port=55901, token="deadbeefdeadbeef"):
-    """写一份假 serve.json——_serve_base 只读 port/token 回基址，不起真服务。"""
-    sj = work / "review" / "serve.json"
-    sj.parent.mkdir(parents=True, exist_ok=True)
-    sj.write_text(json.dumps({"port": port, "token": token, "pid": 0,
-                              "started": "2026-01-01 00:00", "work": str(work)}), encoding="utf-8")
+SV = [sys.executable, "-B", str(ROOT / "tender-review" / "scripts" / "serve_review.py")]
+
+
+def _live_service(work: Path):
+    """起一个真评审台服务并等到 healthz 应答，返回 (Popen, 基址)。
+
+    2.7.2 起 build_review 回显交付链接前先探活（进程在 + healthz 应答 + 记录属于本
+    工作目录），手写一份 serve.json 骗不出链接——这两条用例要看的是链接回显的格式，
+    服务照模型的使用方式真起。"""
+    proc = subprocess.Popen(SV + ["--work", str(work), "--idle-timeout", "0"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+    spath = work / "review" / "serve.json"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 环回探活不走代理
+    base = ""
+    for _ in range(100):
+        if spath.is_file():
+            try:
+                sj = json.loads(spath.read_text(encoding="utf-8"))
+                cand = f"http://127.0.0.1:{sj['port']}/{sj['token']}/"
+                with opener.open(cand + "healthz", timeout=1.5) as r:
+                    if r.status == 200:
+                        base = cand
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+        time.sleep(0.1)
+    return proc, base
+
+
+def _stop_service(proc) -> None:
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
 
 
 def _echo_line(out, tag):
@@ -2659,12 +2688,15 @@ def e67():
     [交付链接] 应为报告页直链。"""
     w = WORK / "br67"
     w.mkdir(parents=True, exist_ok=True)
-    _fake_service(w)
-    rc, out = br(w, "--pages", "report")
-    line = _echo_line(out, "[交付链接]")
-    check("E67 报告构建的交付链接=报告页直链（带 ?v=，非评审台根）",
-          rc == 0 and "report.html?v=" in line and "deadbeefdeadbeef" in line,
-          f"exit={rc} {line[:200]}")
+    proc, base = _live_service(w)
+    try:
+        rc, out = br(w, "--pages", "report")
+        line = _echo_line(out, "[交付链接]")
+        check("E67 报告构建的交付链接=报告页直链（带 ?v=，非评审台根）",
+              rc == 0 and line.startswith(f"[交付链接] {base}report.html?v="),
+              f"exit={rc} {line[:200]}")
+    finally:
+        _stop_service(proc)
 
 
 def e68():
@@ -2684,14 +2716,17 @@ def e69():
     [报告页链接] 一行——模型照抄回显，不自行把评审台链接改标签当报告交付。"""
     w = WORK / "br69"
     w.mkdir(parents=True, exist_ok=True)
-    _fake_service(w)
-    rc, out = br(w, "--pages", "all")
-    link = _echo_line(out, "[交付链接]")
-    rpt = _echo_line(out, "[报告页链接]")
-    check("E69 全量构建交付链接仍是评审台并附报告页直链一行",
-          rc == 0 and "/deadbeefdeadbeef/?v=" in link and "#tab=" in link
-          and "report.html?v=" in rpt,
-          f"exit={rc} {link[:120]} | {rpt[:120]}")
+    proc, base = _live_service(w)
+    try:
+        rc, out = br(w, "--pages", "all")
+        link = _echo_line(out, "[交付链接]")
+        rpt = _echo_line(out, "[报告页链接]")
+        check("E69 全量构建交付链接仍是评审台并附报告页直链一行",
+              rc == 0 and link.startswith(f"[交付链接] {base}?v=") and "#tab=" in link
+              and rpt.startswith(f"[报告页链接] {base}report.html?v="),
+              f"exit={rc} {link[:120]} | {rpt[:120]}")
+    finally:
+        _stop_service(proc)
 
 
 # ---------------------------------------------------------------- 第 10 批：结构要求散文可读性

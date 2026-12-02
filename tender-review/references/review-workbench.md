@@ -54,16 +54,24 @@ agent 无需逐节刷新页面）；静态模式每节重跑 `build_review.py`�
 ```bash
 # 路径 A（默认）：本地服务直写——页面「保存」直接改 work/ 文件
 python3 scripts/build_review.py --work work --pages report   # 分析阶段（解析异常 G1 / G2）：只产分析报告；[交付链接]=报告页直链（无服务=静态文件路径）
-python3 scripts/serve_review.py --work work            # G3 先起服务，打印形如下面的裸 URL
+python3 scripts/serve_review.py --work work            # G3 先起服务：前台常驻进程，用宿主的后台任务机制在单独一次工具调用里起；打印形如下面的裸 URL
 # [评审台服务已启动] http://127.0.0.1:62561/<token>/   （/report.html = 分析报告；/progress.html = 写作进度，自动刷新）
-python3 scripts/build_review.py --work work            # 再全量生成；服务已起时回显 [交付链接]（评审台，带 ?v= 与 #tab 锚点）+ [报告页链接]，照抄交付
+python3 scripts/build_review.py --work work            # 下一次工具调用再全量生成；服务在运行才回显 [交付链接]（评审台，带 ?v= 与 #tab 锚点）+ [报告页链接]，照抄交付
 python3 scripts/serve_review.py --work work --status   # 后续引用前探活（刚起服务不要立刻跑，后台启动有竞态）
 python3 scripts/serve_review.py --work work --stop     # 收尾关停（必做）
 ```
 
-服务未起时全量 `build_review.py` 不回显交付链接，只提示「先起服务再重跑」——
-G3 的顺序是**起服务 → 重跑全量 build → 复制 [交付链接]**；初建那次没有 `?v=`
-链接，不要拿起台时的裸 URL 交付（宿主预览面板对相同 URL 不重载）。
+**起法**：服务要活到用户下一轮点链接——`serve_review.py` 是前台常驻进程，用宿主的
+后台任务机制（如 `run_in_background`）在单独一次工具调用里起，取链接的
+`build_review.py` 放到下一次工具调用；不要 `( … & )` 这类自己脱离的写法（命令跑在
+伪终端下的宿主——WorkBuddy——在调用结束时把这次调用的进程组整组清掉，脱离出去的
+服务跟着没），也不要把起服务和 build 放进同一次工具调用。
+`build_review.py` 回显交付链接前先探活：服务和本命令在同一次工具调用里时不给直链；
+服务没在运行（没起过，或起过已不在——被宿主清掉、机器重启后记录还在）只给静态
+路径或不可用提示，照提示重起、重跑，不拿旧地址拼链接。全量 `build_review.py`
+服务不在时不回显交付链接，只提示「先起服务再重跑」——G3 的顺序是**起服务 → 重跑
+全量 build → 复制 [交付链接]**；初建那次没有 `?v=` 链接，不要拿起台时的裸 URL
+交付（宿主预览面板对相同 URL 不重载）。
 分析阶段两道门（G1 异常 / G2）不受此限：`--pages report` 在服务未起时回显的
 [交付链接] 就是报告页文件路径，静态交付直接可用。
 

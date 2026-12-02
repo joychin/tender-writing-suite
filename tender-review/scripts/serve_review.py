@@ -18,6 +18,13 @@
   启动时探测存活+healthz+token 匹配则复用同一 URL，否则换端口重启；
 - 进程被杀：服务无状态（GET 实时读盘、POST 立即落盘），重启零损失；页面 5s 心跳
   断开自动降级离线模式（修改保留本页，可导出修改包）；agent 用前 --status 探活；
+- 交付链接：build_review 回显前经 link_base 探活（进程在 + healthz 应答 + 记录属于本
+  工作目录），且服务不在「同一次工具调用」里才给——serve.json 只是记录，记录在而服务
+  不在时拿它拼地址，回显出去的 [交付链接] 就是死链（2026-12-02 WorkBuddy 真机：模型在
+  同一次工具调用里 ( … & ) 起服务后跑 build_review，调用结束宿主把这次调用的进程组整组
+  清掉，服务被带走，发出去的直链是空的）。本进程是前台常驻进程，要活到用户下一轮点
+  链接：由宿主的后台任务机制托管，在单独一次工具调用里起；取链接的 build_review 放到
+  下一次工具调用；
 - 僵尸进程：默认空闲 2 小时自动退出（--idle-timeout 0 关闭）；SIGTERM 清理 serve.json
   （Windows 没有 SIGTERM 投递，--stop 是强制结束，记录由 --stop 自己清）；
 - 多会话：同一 work 目录共用一个服务（复用 serve.json），不同 work 各自独立。
@@ -130,6 +137,70 @@ def probe(base: str, timeout: float = 1.5) -> bool:
             return r.status == 200
     except Exception:
         return False
+
+
+def live_base(work: Path) -> tuple[str, str]:
+    """本工作目录的评审台服务若在运行，返回 (基址, "")；不在运行返回 ("", 原因)。
+
+    原因给回显措辞用：none=没有记录（没起过，或 --status／--stop／空闲退出清过）；
+    dead=记录在，进程已不在或不回应探活（宿主回收、kill -9、机器重启——没走 SIGTERM
+    的清理）；foreign=记录不是本工作目录的（复制工作区会把 serve.json 一起带走，
+    拿它拼地址会把别的项目的页面当成这里的交付）。
+    start 的复用判定、--status、build_review 的交付链接三处共用这一个口径。
+    """
+    work = Path(work).resolve()
+    spath = work / SERVE_FILE
+    old = _read_json(spath) if spath.is_file() else None
+    if not old:
+        return "", "none"
+    if old.get("work") != str(work):
+        return "", "foreign"
+    base = _serve_url(old)
+    if base and _pid_alive(old.get("pid", 0)) and probe(base):
+        return base, ""
+    return "", "dead"
+
+
+def _same_tool_call(pid: int) -> bool:
+    """服务进程与本进程是否出自「同一次工具调用」：同属一个进程组，且这个组是本会话
+    控制终端的前台组。
+
+    命令跑在伪终端下的宿主（WorkBuddy：每次工具调用一个伪终端、一个进程组，调用结束
+    kill(-pgid) 整组清掉——sandbox-cli 的字串与 2026-12-02 沙箱日志时序坐实）里，
+    ( … & ) 脱离起的服务留在这次调用的进程组，调用一结束就被带走：它此刻活着，也活
+    不到用户点链接。没有控制终端的宿主（ZCode 走管道、不按组清，实测同样的写法活得过
+    调用）不满足条件，照常给链接。Windows 没有 getpgid／tcgetpgrp；探测异常一律按「不算」。
+    """
+    if not (hasattr(os, "getpgid") and hasattr(os, "tcgetpgrp")):
+        return False
+    try:
+        if os.getpgid(pid) != os.getpgrp():
+            return False
+        fd = os.open("/dev/tty", os.O_RDONLY | os.O_NONBLOCK)  # 没有控制终端的进程打不开它
+    except (OSError, TypeError, ValueError):
+        return False
+    try:
+        return os.tcgetpgrp(fd) == os.getpgrp()
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def link_base(work: Path) -> tuple[str, str]:
+    """交付链接专用：live_base 之上多一道「服务已活过起它的那次工具调用」。
+
+    返回 (基址, "") 或 ("", 原因)，原因比 live_base 多一种 samecall——服务与本进程出自
+    同一次工具调用（_same_tool_call）。只管交付链接：start 的复用判定与 --status 照常
+    认服务在运行（服务确实活着，只是活不到用户点链接）。
+    """
+    base, why = live_base(work)
+    if not base:
+        return base, why
+    old = _read_json(Path(work).resolve() / SERVE_FILE) or {}
+    if _same_tool_call(old.get("pid", 0)):
+        return "", "samecall"
+    return base, ""
 
 
 # ---------- 服务 ----------
@@ -295,11 +366,9 @@ def start(work: Path, idle_timeout: int) -> tuple[str, bool, object]:
     serve.json 一起带走，误复用会让两个目录指向同一个服务（实测踩坑）。"""
     work = work.resolve()
     spath = work / SERVE_FILE
-    old = _read_json(spath) if spath.is_file() else None
-    if old and old.get("work") == str(work):
-        base = _serve_url(old)
-        if base and _pid_alive(old.get("pid", 0)) and probe(base):
-            return base, False, None
+    base, _ = live_base(work)
+    if base:
+        return base, False, None
     token = secrets.token_hex(8)
     state = {"last": time.time(), "started": time.strftime("%Y-%m-%d %H:%M")}
     srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(work, token, state))
@@ -333,9 +402,8 @@ def idle_watchdog(srv: ThreadingHTTPServer, state: dict, idle_timeout: int, spat
 
 def do_status(work: Path) -> int:
     work = work.resolve()
-    old = _read_json(work / SERVE_FILE) if (work / SERVE_FILE).is_file() else None
-    base = _serve_url(old) if old and old.get("work") == str(work) else ""
-    if base and _pid_alive(old.get("pid", 0)) and probe(base):
+    base, _ = live_base(work)
+    if base:
         print(f"[评审台服务运行中] {base}")
         return 0
     (work / SERVE_FILE).unlink(missing_ok=True)
@@ -402,7 +470,9 @@ def main() -> None:
     url, fresh, serve_t = start(work, args.idle_timeout)
     print(f"[评审台服务{'已启动' if fresh else '复用中'}] {url}", flush=True)
     print(f"工作目录：{work.resolve()}", flush=True)
-    print("空闲超时自动退出（--idle-timeout 0 关闭）；收尾时用 --stop 停止。", flush=True)
+    print("前台常驻：须由宿主的后台任务机制托管（服务要活到用户下一轮点链接；用 ( … & ) 脱离"
+          "启动的，命令跑在伪终端下的宿主在调用结束时连进程组一起清掉）；"
+          "空闲超时自动退出（--idle-timeout 0 关闭）；收尾时用 --stop 停止。", flush=True)
     print("重复交付同一页面时，链接须带版本参数 ?v=<产物指纹前8位>（宿主预览面板对相同"
           "URL 不重新加载，带参才强制刷新）——每道门重跑 build_review 后复制其回显的"
           "[交付链接]，不要复用起台时的裸 URL。", flush=True)

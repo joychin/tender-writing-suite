@@ -17,7 +17,8 @@ G3 起（--pages all 且目录已定）另产 work/review/写作进度.html（�
 serve_review.py 复用本模块的 collect_payload / render_html / render_report /
 render_progress 做实时注入。
 
-安全声明：纯本地文件读取，无网络、无外部进程。
+安全声明：纯本地文件读取，无外部进程；仅当工作目录里有评审台服务记录时向本机
+（127.0.0.1）发一次探活，无外联。
 """
 
 from __future__ import annotations
@@ -391,13 +392,50 @@ def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M")
 
 
-def _serve_base(work: Path) -> str:
-    """serve.json（{port,token,pid}）→ 评审台服务基址；服务未启动返回空串。"""
-    try:
-        sj = json.loads((work / "review" / "serve.json").read_text(encoding="utf-8"))
-        return f"http://127.0.0.1:{sj['port']}/{sj['token']}/"
-    except Exception:
-        return ""
+def _serve_state(work: Path) -> tuple[str, str]:
+    """评审台服务基址与「给不了直链」的原因：(基址, "") 或 ("", 原因)。
+
+    口径在 serve_review.link_base：进程在 + healthz 应答 + 记录属于本工作目录（与起服务
+    的复用判定、--status 同一个 live_base），再加「服务不在同一次工具调用里」。serve.json
+    只是记录，记录在而服务不在时拿它拼地址，回显出去的 [交付链接] 就是死链（2026-12-02
+    真机：宿主在调用结束时清掉了用 ( … & ) 起的服务，本命令照常回显直链，用户点开是空页）。
+    """
+    # serve_review 顶层 import build_review；本模块作为脚本运行时 sys.modules 里没有
+    # "build_review" 这一项，直接引会让它把本模块再执行一遍——先登记再引
+    sys.modules.setdefault("build_review", sys.modules[__name__])
+    import serve_review
+    return serve_review.link_base(work)
+
+
+def _serve_absent(why: str) -> str:
+    """给不了直链的说明（link_base 的第二返回值）→ 回显措辞；处置见各处回显。"""
+    if why == "foreign":
+        return ("本工作目录没有在运行的评审台服务：工作目录里的 serve.json 是别的工作区带来的"
+                "记录（复制工作区会连它一起带走），不拿它拼直链")
+    if why == "samecall":
+        return ("评审台服务和本命令出自同一次工具调用，它还没活过这次调用——用 ( … & ) 脱离"
+                "起的服务留在这次调用的进程组里，命令跑在伪终端下的宿主（WorkBuddy 实测）在"
+                "调用结束时整组清掉，这时给的直链发出去是死链")
+    return ("评审台服务起过但已不在运行：serve.json 记录还在，但记录的服务不回应探活——它起过、"
+            "没活到现在（被宿主回收，或机器重启过，都是这个样子）")
+
+
+# 同一次工具调用里的处置（上面那段已讲了为什么，这里只讲怎么做）
+_SERVE_SPLIT = ("把起服务与取链接分成两次工具调用：用宿主的后台任务机制（如 run_in_background）"
+                "单独一次工具调用起服务，起好后到下一次工具调用再重跑本命令")
+
+
+# 起服务的方式——回显给模型读，没起过与起过已不在两处同一段话。serve_review 是前台常驻进程，
+# 要活到用户下一轮点链接：交给宿主的后台任务机制托管，在单独一次工具调用里起；取链接的
+# build_review 放到下一次工具调用——服务留在起它那次调用的进程组里，宿主调用结束就清组
+# （WorkBuddy），放进同一次调用则它被清掉前探活照样通过（所以 link_base 另有同一次调用的判定）。
+# 2026-12-02 真机：无服务时本命令回显「要在线直链先跑 serve_review.py 起服务，再重跑本命令」，
+# 没说怎么起——模型 4 秒后用 ( … & ) 起服务、sleep 2 后在同一次工具调用里跑本命令，调用
+# 结束宿主清掉进程组，直链发出去时端口已经没人听。
+_SERVE_HOWTO = ("serve_review.py 是前台常驻进程，用宿主的后台任务机制（如 run_in_background）"
+                "在单独一次工具调用里起，不要用 ( … & ) 这类自己脱离的写法——命令跑在伪终端下的"
+                "宿主（WorkBuddy 实测）在调用结束时把这次调用的进程组整组清掉，脱离出去的服务"
+                "跟着没，发出去的直链是死链；也不要和本命令放进同一次工具调用")
 
 
 # ---------------------------------------------------------------- 产物指纹
@@ -617,6 +655,7 @@ def main() -> None:
         print(f"[结构要求超长段] {detail}——报告页按源行分段，整段连排会挤成一团没法逐条看；"
               f"把 {work}/analysis/requirements-format.md「一、」的概括描述按条款拆行"
               "（一条要求一行、各带出处，▲无效条款单独成行）后重跑本命令重出页面。")
+    base, why = _serve_state(work)
     if args.pages == "all":
         out = Path(args.out) if args.out else work / "review" / WORKBENCH_FILENAME
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -637,14 +676,18 @@ def main() -> None:
                 marker.write_text(json.dumps({"at": _now()}), encoding="utf-8")
                 print(f"[进度面板已首开] 标记已落盘 {marker}——写节首开闸解除"
                       "（docx_toolkit / check_writing --section 放行）。")
-                base = _serve_base(work)
-                fp8 = fingerprint(work)[:8]
-                link = f"{base}progress.html?v={fp8}" if base else str(prog)
+                link = f"{base}progress.html?v={fingerprint(work)[:8]}" if base else str(prog)
+                if base:
+                    mode = "（链接带版本参数，宿主对相同 URL 不重载，带参点击即强制刷新）"
+                elif why == "none":
+                    mode = "（静态模式发文件路径）"
+                else:
+                    mode = ("（静态模式发文件路径——此时还拿不到评审台服务的在线链接，"
+                            "处置见下方 [交付链接] 行）")
                 print(f"★ 把写作进度面板以 Markdown 链接发给用户再写第一节"
-                      f"{'（链接带版本参数，宿主对相同 URL 不重载，带参点击即强制刷新）' if base else '（静态模式发文件路径）'}："
+                      f"{mode}："
                       f"[打开写作进度面板]({link})。链接后带一句预期管理："
                       "「正文开始连续生成，进度随时在这个面板看；写完或遇到要你定的事我再停」。")
-    base = _serve_base(work)
     fp8 = fingerprint(work)[:8]
     if args.pages == "report":
         # 分析阶段（G1 异常门 / G2）交付面＝报告页本身：[交付链接] 给报告页直链或静态路径
@@ -653,9 +696,16 @@ def main() -> None:
                   "（分析报告页直链，带版本参数——宿主预览面板对相同 URL 不重新加载，"
                   "带参链接点击即强制重载出最新数据；文案写「打开招标文件分析报告」；"
                   "评审台链接由全量构建回显，勿拿本链接当评审台交付）")
+        elif why == "none":
+            print(f"[交付链接] {report}（报告页静态文件，浏览器直接打开即可交付；"
+                  f"要在线直链：先起服务、再重跑本命令取直链。{_SERVE_HOWTO}）")
+        elif why == "samecall":
+            print(f"[交付链接] {report}（报告页静态文件，浏览器直接打开即可交付；"
+                  f"{_serve_absent(why)}。{_SERVE_SPLIT}取直链）")
         else:
             print(f"[交付链接] {report}（报告页静态文件，浏览器直接打开即可交付；"
-                  "要在线直链先跑 serve_review.py 起服务，再重跑本命令）")
+                  f"{_serve_absent(why)}。重新起服务、到下一次工具调用再重跑本命令取直链。"
+                  f"{_SERVE_HOWTO}）")
     elif base:
         print(f"[交付链接] {base}?v={fp8}"
               "（评审台，带版本参数——宿主预览面板对相同 URL 不重新加载，"
@@ -663,10 +713,18 @@ def main() -> None:
               "#tab=promise / #tab=overview；每道门重跑本命令后复制新的回显链接，勿复用旧链接）")
         print(f"[报告页链接] {base}report.html?v={fp8}"
               "（分析报告页直链——给用户看报告全量时照抄本行，勿拿评审台链接改标签）")
+    elif why == "none":
+        print("[交付链接] 服务未起，暂不可用——先起服务、再重跑本命令取带 ?v= 的交付链接"
+              "（服务模式 GET 实时读盘，页面数据以最新产物为准）。"
+              f"{_SERVE_HOWTO}")
+    elif why == "samecall":
+        print(f"[交付链接] 暂不给直链——{_serve_absent(why)}。"
+              f"{_SERVE_SPLIT}取带 ?v= 的交付链接")
     else:
-        print("[交付链接] 服务未起，暂不可用——先跑 serve_review.py 起服务，"
-              "再重跑本命令取带 ?v= 的交付链接（服务模式 GET 实时读盘，"
-              "页面数据以最新产物为准）")
+        print(f"[交付链接] 服务不在运行，暂不可用——{_serve_absent(why)}。"
+              f"重新起服务、到下一次工具调用再重跑本命令取带 ?v= 的交付链接"
+              "（服务模式 GET 实时读盘，页面数据以最新产物为准）。"
+              f"{_SERVE_HOWTO}")
     print("[停轮提醒] 以 Markdown 链接或文件指引让用户打开页面，本轮停轮等答复（指针带「需要你补充」表格；固定告知：不补充也可以继续——缺失部分以 Word 批注标注）"
           "（用户已明确授权连续模式除外）。"
           "用户回「继续/先这样」只越过本门等待、推进到下一门产物落盘为止，"
