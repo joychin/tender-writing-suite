@@ -13,7 +13,7 @@ examples_en:
   - "Write the bid based on this tender document"
   - "Analyze this tender document and tell me how to structure our response"
   - "Check my bid document for anything missing"
-version: 2.7.2
+version: 2.7.3
 author: 灵燕智能
 ---
 
@@ -122,6 +122,7 @@ work/
   body/                     写作指引/关键事实与承诺.md、<节>.docx（多册加 <册名>/ 层）
   review/                   评审台/报告/进度页、服务记录与备份
   decisions.json            确认台账（对用户说「你的确认记录」）
+  用户要求.md               你明确提的要求：怎么读、怎么分析、怎么写（对用户说「你提的要求」）
 ```
 
 ## 环境与模板
@@ -162,5 +163,9 @@ python-docx ≥1.0；EMF/WMF 矢量图拷不进（工具告警跳过），需图
 - 用户误投《投标文件》（乙方应标）→ 先确认文件类型再继续；
 - `work/body/关键事实与承诺.snapshot.json` 由 check_writing 维护（承诺值变更时
   旧值自动纳入残留扫描），勿手工删改；
+- 用户对这次标书**怎么读、怎么分析、怎么写明确提的要求**（称谓语气、重点取舍、材料
+  怎么用、分析颗粒度、图表怎么呈现），当场落 `work/用户要求.md`、先记后做；只记用户
+  明确说的，事实数值归承诺清单、招标要求归分析表、门的拍板归确认记录，不双写；判据与
+  范围见 @references/stage-gates.md「用户要求」节；
 - 回复规范（业务语言优先、结果→影响→下一步、未完成不称完成）：
   @references/reply-style.md。

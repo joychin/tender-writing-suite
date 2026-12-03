@@ -4,7 +4,7 @@
 把主会话选好的一批节拼成一份自包含批次文件（work/dispatch/批次-NN-<缩写>.md），
 子任务以该文件为输入开工——主会话不再手写自包含提示词（模型罗列的清单实测会
 塌成几字节缩写，子代理只能 ls/grep 自救重建上下文，占整本输入 token 六成）。
-拼装内容全部来自落盘产物（目录树/写作指引/承诺清单/已解析素材/已写节），同批
+拼装内容全部来自落盘产物（目录树/写作指引/承诺清单/已解析素材/已写节/用户要求），同批
 字节确定、可复查、改产物后重跑即得新批次。
 
 用法：
@@ -18,7 +18,8 @@
 
 批次文件结构（块序固定）：任务行 / 开工纪律 / 脚本绝对路径 / 今天日期 /
 逐节块【第 i 节】（输出路径·模式·图示·要求原文·素材名片·缺口原文）/
-承诺清单全文 / 兄弟节开头摘要 / 写作方法论全文（section-writing.md 内联）。
+承诺清单全文 / 兄弟节开头摘要 / 用户要求（work/用户要求.md 有条目才出现）/
+写作方法论全文（section-writing.md 内联）。
 
 安全声明：纯本地文件读取，写一个批次文件；无网络、无外部进程。
 """
@@ -55,7 +56,8 @@ def _sibling_scripts(name: str) -> Path:
 
 _DOCX_SCRIPTS = _sibling_scripts("tender-docx")
 sys.path.append(str(_DOCX_SCRIPTS))
-from check_writing import _registry_payload, table_rows  # noqa: E402
+from check_writing import (  # noqa: E402
+    _registry_payload, format_user_rules, load_user_rules, table_rows)
 from docx_toolkit import build_tree, parse_outline, sanitize_name  # noqa: E402
 
 SCRIPTS_DIR = Path(__file__).parent
@@ -310,6 +312,15 @@ def build(work: Path, sections_arg: str, out_dir: Path) -> Path:
     blocks.append("兄弟节开头摘要（避免跨节重复展开；已排除本批节）："
                   + ("\n" + "\n".join(sibs) if sibs else "\n  （同册暂无已写节）"))
 
+    # 用户要求复印：子任务只拿这份说明书、看不到对话——work/用户要求.md 有条目才内联，
+    # 放在写作纪律之前并写明冲突时谁优先（用户的写法要求高于套件内置的语言纪律，
+    # 招标文件硬要求最高）。没有条目不加块：批次文件与没有这份文件时逐字相同。
+    rules = load_user_rules(work)
+    if rules:
+        blocks.append(format_user_rules(
+            rules, "用户要求（用户对这次标书怎么读、怎么分析、怎么写提的要求，逐条照办；"
+                   "与下面的写作纪律冲突时以这里为准，与招标文件硬要求冲突时以招标文件为准）："))
+
     method = _read(METHOD_PATH)
     if method:
         blocks.append("写作纪律（完整方法论已内联——不要再读 section-writing.md）：\n"
@@ -337,6 +348,9 @@ def main() -> None:
     dest = build(work, args.sections, out_dir)
     size = dest.stat().st_size
     print(f"[批次已生成] {dest}（{size / 1024:.0f} KB）")
+    n_rules = len(load_user_rules(work))
+    if n_rules:
+        print(f"〔用户要求〕{n_rules} 条已内联进批次提示词")
     if not (work / "review" / ".progress-opened").is_file():
         print("⚠️ 写作进度面板未首开（work/review/.progress-opened 不存在）——派发前先跑 "
               "build_review.py 加 --open-progress 首开面板并把链接发给用户，"

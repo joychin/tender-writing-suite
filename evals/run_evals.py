@@ -291,6 +291,7 @@ def run_discipline(host, case: dict, run_dir: Path) -> dict:
     seed_variant(case_dir, case.get("seed", {}))
     # 每条用例一个独立会话（cwd=用例目录）；多轮在同一会话连续 send（上下文延续，替代 --resume）
     sid, transcript = None, []
+    import zcode_host as _zh  # 同目录；超时要与断连分开处置
     for i, msg in enumerate(case["turns"]):
         turn, err = {}, ""
         for _attempt in range(RETRIES + 1):
@@ -301,9 +302,16 @@ def run_discipline(host, case: dict, run_dir: Path) -> dict:
                 turn = host.run_turn(sid, msg, timeout=case.get("timeout", 600))
                 err = ""
                 break
+            except _zh.TurnTimeout as exc:
+                # 超时不重试：那个会话还在跑（宿主不会因为客户端不等了就停掉它），在同一
+                # 工作区再起一个会话就是两个会话抢着改同一批文件——2026-12-03 D03 工作区里
+                # 三个会话叠了 20 分钟，多出一份「技术方案_更新版.docx」。时限不够就把用例的
+                # timeout 给够（写整节的用例模型实跑 20–30 分钟）。
+                err = f"{type(exc).__name__}: {str(exc)[:150]}"
+                break
             except Exception as exc:  # noqa: BLE001
                 err = f"{type(exc).__name__}: {str(exc)[:150]}"
-                sid = None  # 断连/超时后整会话重建
+                sid = None  # 断连后整会话重建
                 time.sleep(2)
         transcript.append({"user": msg, "response": turn.get("text", ""),
                            "usage": turn.get("tokens"), "finish": turn.get("finish"),

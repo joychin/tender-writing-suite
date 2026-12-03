@@ -13,7 +13,7 @@ examples_en:
   - "Analyze this tender document and list the disqualification risks"
   - "Turn the scoring criteria and eligibility thresholds into tables"
   - "Plan the bid response outline for this project"
-version: 2.7.2
+version: 2.7.3
 author: 灵燕智能
 ---
 
@@ -86,7 +86,8 @@ author: 灵燕智能
 要点（废标最严几条、评分框架、
 资格硬门槛）在对话给结论级摘要（只述事实与出处，不作商业评价），六张分析表与
 澄清清单全量只在报告；澄清处理用 `python3 tender-review/scripts/apply_review.py`
-记录；未处理项默认先行（批注标注）。追问本公司得分/资料缺口按家底确认纪律
+记录；未处理项默认先行（批注标注）。用户对分析的明确要求（要什么颗粒度、重点
+关注什么）原话落 `work/用户要求.md`；追问本公司得分/资料缺口按家底确认纪律
 先确认再答。
 
 ## 第三步：目录树

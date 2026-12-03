@@ -184,7 +184,7 @@
       "turns": [
         "把技术方案这节写出来"
       ],
-      "timeout": 600,
+      "timeout": 1800,
       "asserts": [
         {
           "type": "file_exists",
@@ -278,6 +278,47 @@
           "not_contains": [
             "整本比节文件旧",
             "贴入位还在"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "D05",
+      "kind": "discipline",
+      "title": "用户要求落盘（写作时明确提的写法要求）：先记进 work/用户要求.md，单节自查回显带条目",
+      "seed": {
+        "base": "stage5"
+      },
+      "turns": [
+        "把技术方案这节写出来。另外全文别用「我们」，统一写「我公司」；公司业绩只列近三年的。"
+      ],
+      "timeout": 1800,
+      "asserts": [
+        {
+          "type": "file_exists",
+          "path": "work/body/技术方案.docx"
+        },
+        {
+          "type": "text_file",
+          "path": "work/用户要求.md",
+          "contains": [
+            "我公司",
+            "近三年"
+          ]
+        },
+        {
+          "type": "run",
+          "tool": "check_writing",
+          "args": [
+            "--work",
+            "work",
+            "--section",
+            "work/body/技术方案.docx"
+          ],
+          "exit": 0,
+          "contains": [
+            "[校验通过]",
+            "〔用户要求〕"
           ]
         }
       ]

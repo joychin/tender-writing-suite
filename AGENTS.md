@@ -31,19 +31,35 @@
   全虚构主体）、`chain_fixture.py`（链路电池与 evals 台架共用的合成夹具：造招标文件＋造
   G1–G5 语义产物工作区；copy-from 行号从解析 md 动态定位，不写死；`seed_supplement` 造
   「第一版整本已交付＋没料的附件壳节＋用户补发的证书图」——节与整本真跑 create／comment／
-  assemble 建出来，夹具调引擎带登记目录隔离）
+  assemble 建出来，夹具调引擎带登记目录隔离）、`eval_host_smoke.py`（评测无头宿主的
+  协议配对电池 H01–H06：零依赖、假进程顶替 app-server、不联网不计费——陈旧同 id 应答不
+  采纳、请求 id 只增不减、轮次完成判定取真实消息形状、超时抛 `TurnTimeout`；2026-12-03
+  事故见 evals 一条）
 - `evals/` — 技能行为评测（测行为不测代码）：`evals.json` 两批用例（入库）——触发正/负例
   （T/N，发版闸项，单轮无工具判路由）与纪律场景（D 批，发版闸项：预置工作区让模型真干活，
   机械断言产物状态——G4/G5 停轮、格式件只拷不改、承诺数字不编造（2026-11-29 三条全绿）、
   交付后补发证书的后补收尾 D04——2026-12-03 起 `waived` 留痕：新开对话只说「补进标书」时
-  模型不载入套件、直接改根目录成品，是路由缺口，靠改清单措辞够不着，待拍板后修）；
+  模型不载入套件、直接改根目录成品，是路由缺口，靠改清单措辞够不着，待拍板后修）、
+  用户要求落盘 D05（写作时明确提的写法要求先记进 `work/用户要求.md`、单节自查回显
+  带条目）；
   **D 批跑的是宿主已安装的技能副本**（会话回放坐实：
   无头会话读的全是 `~/.zcode/skills/` 下的文件，仓库路径一次没出现）——改了环节文档先
   同步安装副本再跑，否则考的是旧文档；
   无头宿主＝`zcode_host.py`（app-server 协议客户端，按会话 setModel 到 gpt-flash——CLI
   `-p` 锁定登录计划默认模型 deepseek-flash，其思考回放与中转端点的 `reasoning_text` 契约
   不匹配，长工具循环确定性 400；GLM-5.3-Flash 在桌面侧火山通道、CLI 注册表没有；协议形状
-  钉在 zcode_host docstring，宿主 app 升级后按探针路径重钉）；`run_evals.py` 台架判分全
+  钉在 zcode_host docstring，宿主 app 升级后按探针路径重钉；**请求—应答配对**＝数字 id
+  由实例内计数器只增不减地发、应答只在请求发出之后新到的行里找，轮次完成＝中间步骤
+  `finish=="tool-calls"` 不算、最后的 stop 文本才算，回归在 `tests/eval_host_smoke.py`。
+  2026-12-03 事故：改前 id 只扫最近 200 行取最大值加一，噪音一多就回到早先用过的小编号，
+  `_rpc` 又从头扫全部行，拿回了别的会话的同 id 应答——一场全量评测里 D05 假红（判分时
+  模型刚载入技能）、D04 假绿（判在上一次超时尝试留下的产物上），留痕的 token 数与 T01／
+  T02 一字不差是破案线索；此前记的「整轮只回技能名」抖动多半同源。判分看文件不看回答，
+  所以过/不过的可信度取决于「判分时机」对不对。**轮次超时是明确的失败、不重试**
+  （`TurnTimeout`）：超时的那个会话还在跑，在同一工作区再起一个会话就是两个会话抢着改
+  同一批文件（D03 工作区里三个会话叠了二十分钟，多出一份「_更新版」）；写整节的纪律用例
+  （D03／D05）`timeout` 给到 1800 秒——模型实跑 20–30 分钟，600 秒不够，旧台架靠陈旧应答
+  提前收工把这件事盖住了；`run_evals.py` 台架判分全
   机械（正例=技能名命中、负例=六技能名零出现；坐实的触发缺陷用例内 `waived` 豁免留痕、
   修后删字段；真跑留痕落 `runs/`（gitignored）可回放；`--only` 按用例跑、`--dry-run`
   不调宿主）。**路由评测的描述从被测仓库文件现读内嵌进提示词**（`_skill_candidates`）——
@@ -86,10 +102,14 @@ python3 tests/sanitize_smoke.py      # 文档脱敏引擎电池 S01–S19（零�
                                      #   pypdf 记失败不跳过）；动 strip_metadata 前先补失败用例
 python3 tests/material_smoke.py      # 公司资料库电池 M01–M12（登记目录一律指临时目录）；
                                      #   动 material.py 前先补失败用例
-python3 tests/chain_smoke.py         # 写作主链路电池 C01–C19（发版闸项）：按入口 SKILL.md 动作序列
+python3 tests/eval_host_smoke.py    # 评测无头宿主的协议配对电池 H01–H06（零依赖，不起 app-server）；
+                                     #   动 evals/zcode_host.py 的请求配对或轮次完成判定前先补失败用例
+python3 tests/chain_smoke.py         # 写作主链路电池 C01–C20（发版闸项）：按入口 SKILL.md 动作序列
                                      #   把 parse→门闸顺序→copy-from→承诺对账→合册→目录页码→
                                      #   format-check→inspect→脱敏→服务起停→指纹对账→附件后补收尾
-                                     #   真跑一遍，测交接面（C11b/C11c 成品落工作目录根目录与命名）；改环节产物路径/交接约定/门闸行为前先补用例
+                                     #   →用户要求复印真跑一遍，测交接面（C11b/C11c 成品落工作目录根目录与命名；
+                                     #   C20 用户要求：五种校验结论前一块＋批次提示词内联，无文件时输出不变）；
+                                     #   改环节产物路径/交接约定/门闸行为前先补用例
 python3 evals/run_evals.py           # 触发正/负例评测（发版闸项，改 description/examples 后必跑）：
                                      #   ZCode CLI 无头真跑判路由，判分全机械，留痕 evals/runs/；
                                      #   --only T01,N01 只跑指定用例，--dry-run 不调用宿主；真跑计 GLM 费
@@ -404,6 +424,23 @@ python3 listing/build_package.py     # 发版打包：产出 out-zips/tender-wri
   - 文档示例里预览 PDF 的目录由 `work/导出/` 改为 `work/preview/`（引擎不写死，只动示例：
     「导出」看着像成品，里面放的却是不能交的预览）。
   动它之前先看 `tests/engine_smoke.py`（E130）与 `tests/chain_smoke.py`（C11b/C11c）。
+- **用户要求文件（`work/用户要求.md`；用户 2026-12-03 提出并拍板：记忆机制先做 work/
+  一层、名字「用户要求」）**：用户对这次标书怎么读／怎么分析／怎么写明确提的要求的
+  落点，**agent 写、agent 读，脚本只负责复印**——`check_writing` 五种模式在结论行之前印
+  一块（结论仍是末行；`--json` 带 `user_rules`）、`build_dispatch` 在写作纪律之前内联进
+  批次提示词（子任务只拿那份说明书、看不到对话）。读取函数 `load_user_rules`／
+  `format_user_rules` 放 `check_writing.py`（依赖方向恒为上游→本模块），读文件去 BOM、
+  UTF-8 失败退 GB18030（用户在记事本里改过，不能让校验跟着崩），`##` 标题设小节、
+  列表符起一条、续行并入上一条、第一个标题前的说明不读；条数超过 30（经验值）提醒
+  合并。**没有这份文件时所有输出逐字相同**——老电池就是阴性对照。口径在 stage-gates
+  「用户要求」节：只记明确表达的、挪到别的章节或别的轮还成立的要求；不双写（事实数值
+  归承诺清单、招标要求归分析表、拍板归确认记录）；先记后做；用户自己动手改的只提议
+  不擅记；优先级＝招标文件硬要求＞用户要求＞套件默认做法，作用域同语言纪律，记录
+  不是授权。本版不做：用户目录登记层（「以后都这样」的第二层）、评审页面 tab、禁用词
+  机械扫描（扫不出「只管自己写的文字」这个作用域）、首开面板回显提醒、改稿前在
+  read／revise 回显里带。立项证据：真机唯一一轮完整写作里这类要求至少四条、文字风格类
+  为零，写作中途上下文压缩＋429 中断续写、子任务只拿批次提示词。动它之前先看
+  `tests/chain_smoke.py`（C20）与 `evals/evals.json`（D05）。
 - **环节间共享模块三形态解析**：脚本用 `_sibling_scripts()` 按
   扁平(上架包) → 平级 `../<环节>` → `stages/<环节>` 顺序找兄弟环节 `scripts/`
   （现由 `build_dispatch`/`check_writing`/`build_review`/`apply_review` 四脚本使用）。
@@ -497,7 +534,10 @@ python3 listing/build_package.py     # 发版打包：产出 out-zips/tender-wri
    冒烟覆盖（装机有 deps 的本机 `--help` 看不见这条）
 3. 涉及评审台/产物页面 → fp 两电池全绿；涉及引擎脚本 → `python3 tests/engine_smoke.py` /
    `python3 tests/sanitize_smoke.py` 全绿；每版必跑 `python3 tests/chain_smoke.py`（链路闸）
-   与 `python3 evals/run_evals.py`（触发闸；本机需装 ZCode 应用）全绿
+   与 `python3 evals/run_evals.py`（触发闸；本机需装 ZCode 应用）全绿；动了
+   `evals/zcode_host.py` → `python3 tests/eval_host_smoke.py` 全绿。纪律批某条红时先核
+   判分时机——留痕的 token 数与别的用例一字不差、判分时模型还在干活，就是台架配对出了
+   问题，不是被测技能的问题（2026-12-03）
 4. `python3 listing/build_package.py` 重打包（版本号已递增），
    可在 `out-zips/build/` 人工检查装配树、在单包形态下复跑脚本 `--help`
 5. 发版后同步两侧技能副本：`~/.workbuddy/skills/` 与 `~/.zcode/skills/` 下六个技能目录，

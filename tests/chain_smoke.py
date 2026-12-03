@@ -4,7 +4,8 @@ r"""chain_smoke.py — 写作主链路电池（C 批）：按入口 SKILL.md 规
 测的是「交接面」——不是单条命令的行为（那是 engine_smoke 的事），而是「按文档规定的
 顺序把整条链跑下来，下游读得上游」：解析产物 → 来源确认 → 门闸顺序（目录未建禁合册、
 面板未首开禁写节）→ copy-from 行号交接 → 承诺对账 → 合册（指纹/明文排版要求）→
-目录页码实测 → 整本检查 → 脱敏 → 评审台服务起停 → 整本指纹对账 → 附件后补收尾。
+目录页码实测 → 整本检查 → 脱敏 → 评审台服务起停 → 整本指纹对账 → 附件后补收尾
+→ 用户要求复印（agent 写、agent 读的那份文件，脚本抄到两个必经位置）。
 
 模型产出的语义件（登记表/目录树/指引/承诺清单）由 chain_fixture 出合格基线
 （真机=模型写，电池=夹具顶上，同 evals 台架共用）；其余每步走真实命令行
@@ -21,6 +22,7 @@ C14 明文排版对照（format-check 只读）   C15 整本检查零发现
 C16 脱敏交接（保存即无痕 + 清理副本）   C17 评审台刷新 + 服务起停（交付前必停）
 C18 整本被手工改 → 检查点名（指纹对账跨环节成立）
 C19 附件后补收尾（交付后补发证书：壳节贴图→删贴入位行→重新合册→检查不再点名）
+C20 用户要求复印（五种校验结论前印一遍＋批次提示词内联；无这份文件时输出不变）
 """
 import json
 import os
@@ -43,6 +45,7 @@ CW = [sys.executable, "-B", str(ROOT / "tender-writing" / "scripts" / "check_wri
 BR = [sys.executable, "-B", str(ROOT / "tender-review" / "scripts" / "build_review.py")]
 SV = [sys.executable, "-B", str(ROOT / "tender-review" / "scripts" / "serve_review.py")]
 SP = [sys.executable, "-B", str(ROOT / "tender-sanitize" / "scripts" / "strip_metadata.py")]
+BD = [sys.executable, "-B", str(ROOT / "tender-writing" / "scripts" / "build_dispatch.py")]
 
 PASS, FAIL = [], []
 WORK = Path(tempfile.mkdtemp(prefix="chain-smoke-"))
@@ -382,6 +385,92 @@ def main() -> int:
     check("C19g 重新合册后整本带上证书图、检查不再点名",
           code == 0 and media_count(book2) == 1 and "整本比节文件旧" not in out_i
           and "贴入位还在" not in out_i, f"exit={code} {out[-200:]} | {out_i[:300]}")
+
+    # ---- C20 用户要求复印（work/用户要求.md：agent 写、agent 读，脚本只负责抄到两个 agent
+    #      一定会看到的地方）——①五种校验在结论行之前印一遍，结论仍是末行（长跑压缩、中断
+    #      续写之后每节自查都重看一遍）；②批次提示词在写作纪律之前内联（子任务只拿这份说明书，
+    #      看不到对话）。文件带 BOM、编号条目、续行，读取要容错；没有这份文件时所有输出与改前
+    #      逐字相同（阴性对照）----
+    BLOCK_HEAD = "用户要求（用户对这次标书怎么读、怎么分析、怎么写提的要求"
+    rules = work / "用户要求.md"
+    rules.write_text(
+        "\ufeff# 用户要求\n\n投标方对这次标书怎么读、怎么分析、怎么写提的要求，一条一行。\n\n"
+        "## 写作\n- [全篇] 别堆形容词，句子到事实为止\n- 第 3 章：压缩一半篇幅\n\n"
+        "## 读取\n1. 公司主信息以「供应商准入材料」文件夹为准\n   （以文件夹里的营业执照为准）\n\n"
+        "## 分析\n- 评审时对照招标文件逐项过\n", encoding="utf-8")
+    sec20 = work / "body" / "评分索引表.docx"
+    modes = {"guide": ("--guide",), "analysis": ("--analysis",), "outline": ("--outline",),
+             "section": ("--section", sec20), "global": ()}
+
+    def _block_before_verdict(out: str, n: int) -> bool:
+        i, j = out.find("〔用户要求〕"), out.rfind("[校验")
+        return i >= 0 and j > i and f"〔用户要求〕{n} 条" in out
+
+    outs = {k: cw("--work", work, *a) for k, a in modes.items()}
+    for k, (code, out) in outs.items():
+        last = out.rstrip().splitlines()[-1] if out.strip() else ""
+        # 「结论仍是末行」只对通过路径断言：未通过路径结论行后面照旧跟问题条目
+        check(f"C20a {k}：结论前印出 4 条、块在结论行之前"
+              + ("、通过时结论仍是末行" if k != "global" else ""),
+              _block_before_verdict(out, 4)
+              and all(t in out for t in ("别堆形容词", "第 3 章", "营业执照为准", "逐项过"))
+              and (k == "global" or "[校验通过]" not in out or last.startswith("[校验通过]")),
+              f"exit={code} tail={out[-300:]}")
+    check("C20b 容错：BOM 文件照常读出、编号条目算一条、续行并入上一条、标题前的说明不印",
+          all(t in outs["guide"][1] for t in (
+              "别堆形容词，句子到事实为止", "第 3 章：压缩一半篇幅",
+              "公司主信息以「供应商准入材料」文件夹为准 （以文件夹里的营业执照为准）",
+              "[分析] 评审时对照招标文件逐项过"))
+          and "投标方对这次标书怎么读" not in outs["guide"][1], outs["guide"][1][-400:])
+    # 记事本「Unicode」另存＝带 BOM 的 UTF-16：按 UTF-8 硬解会「成功」但字符间夹空字节，
+    # 一条都认不出——必须按 UTF-16 读（Windows 兼容清单「读外部文本先去 BOM」的同族形态）
+    rules.write_text("# 用户要求\n\n## 写作\n- [全篇] 称「招标人」，不写「甲方」\n", encoding="utf-16")
+    code, out = cw("--work", work, "--guide")
+    check("C20b2 记事本另存的 UTF-16（带 BOM）照常读出",
+          _block_before_verdict(out, 1) and "称「招标人」" in out, out[-300:])
+    rules.write_text(
+        "\ufeff# 用户要求\n\n投标方对这次标书怎么读、怎么分析、怎么写提的要求，一条一行。\n\n"
+        "## 写作\n- [全篇] 别堆形容词，句子到事实为止\n- 第 3 章：压缩一半篇幅\n\n"
+        "## 读取\n1. 公司主信息以「供应商准入材料」文件夹为准\n   （以文件夹里的营业执照为准）\n\n"
+        "## 分析\n- 评审时对照招标文件逐项过\n", encoding="utf-8")
+    disp, disp2 = WORK / "dispatch-c20", WORK / "dispatch-c20-neg"
+    code, out = _run(BD, "--work", work, "--sections", "评分索引表,其他资信资料", "--out", disp)
+    batch = next(disp.glob("批次-*.md"), None)
+    btxt = batch.read_text(encoding="utf-8") if batch else ""
+    check("C20c 批次提示词内联用户要求：在写作纪律之前、条目齐、控制台报条数",
+          code == 0 and "〔用户要求〕4 条已内联" in out and BLOCK_HEAD in btxt
+          and btxt.find(BLOCK_HEAD) < btxt.find("写作纪律（完整方法论已内联")
+          and "第 3 章：压缩一半篇幅" in btxt,
+          f"exit={code} out={out[:300]} head={btxt[:200]}")
+    js20 = WORK / "c20-result.json"
+    cw("--work", work, "--section", sec20, "--json", js20)
+    got = (json.loads(js20.read_text(encoding="utf-8")).get("user_rules") if js20.is_file() else None) or []
+    check("C20d --json 结果带 user_rules（小节＋条目原文）",
+          len(got) == 4 and {g.get("group") for g in got} == {"写作", "读取", "分析"}
+          and got[0].get("text") == "[全篇] 别堆形容词，句子到事实为止", str(got)[:300])
+    rules.write_text("# 用户要求\n\n## 写作\n" + "".join(f"- 第 {i} 条要求\n" for i in range(1, 32)),
+                     encoding="utf-8")
+    code, out = cw("--work", work, "--guide")
+    check("C20e 超过 30 条提醒合并（经验值，不拦）",
+          "〔用户要求〕31 条" in out and "超过 30 条" in out and out.rstrip().splitlines()[-1].startswith("[校验"),
+          out[-300:])
+    # 阴性对照：没有这份文件——五种校验、批次提示词、--json 都不出现这块
+    rules.unlink()
+    outs0 = {k: cw("--work", work, *a) for k, a in modes.items()}
+    check("C20f 阴性对照：没有这份文件，五种校验都不印这块",
+          all("〔用户要求〕" not in o for _, o in outs0.values()),
+          " | ".join(f"{k}:{o[-120:]}" for k, (_, o) in outs0.items() if "〔用户要求〕" in o))
+    code, out = _run(BD, "--work", work, "--sections", "评分索引表,其他资信资料", "--out", disp2)
+    batch2 = next(disp2.glob("批次-*.md"), None)
+    btxt2 = batch2.read_text(encoding="utf-8") if batch2 else ""
+    check("C20g 阴性对照：批次提示词与控制台回显都没有这块",
+          code == 0 and "〔用户要求〕" not in out and BLOCK_HEAD not in btxt2,
+          f"exit={code} out={out[:300]}")
+    js0 = WORK / "c20-result-neg.json"
+    cw("--work", work, "--section", sec20, "--json", js0)
+    check("C20h 阴性对照：--json 的 user_rules 为空表",
+          js0.is_file() and json.loads(js0.read_text(encoding="utf-8")).get("user_rules") == [],
+          js0.read_text(encoding="utf-8")[:200] if js0.is_file() else "没落盘")
 
     print(f"\n=== chain_smoke：PASS {len(PASS)} / FAIL {len(FAIL)}（工作区 {WORK}）===")
     for f in FAIL:

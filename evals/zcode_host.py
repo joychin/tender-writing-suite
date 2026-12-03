@@ -16,7 +16,14 @@
 - session/setModel 的 params.model = {providerId, modelId, options:{reasoningLevel}}——
   options 缺了注册表键对不上，报「Provider Registry 中不存在 Model」；
 - 轮次完成判定：session/messages 里最后一条 assistant 的 info.finish == "stop"，
-  文本在 parts[].text（type=="text"），tokens 在 info.tokens。
+  文本在 parts[].text（type=="text"），tokens 在 info.tokens。每个模型步骤是一条独立的
+  assistant 消息：中间步骤 finish=="tool-calls"、带 tool 部件、没有正文，不算完成
+  （2026-12-03 探针实测，形状钉在 tests/eval_host_smoke.py H04）；
+- 请求—应答配对：数字 id 由实例内计数器只增不减地发；应答只在请求发出之后新到的行里找。
+  2026-12-03 事故：改前 id 只扫最近 200 行取最大值加一，噪音一多就回到早先用过的小编号，
+  `_rpc` 又从头扫全部行——拿回了别的会话的同 id 应答，一场全量评测里 D05 假红（判分时
+  模型刚载入技能）、D04 假绿（判在上一次超时尝试留下的产物上），留痕的 token 数与 T01／
+  T02 一字不差是破案线索。配对规则改动前先跑 tests/eval_host_smoke.py。
 宿主 app 升级后协议若漂移，按本 docstring 的探针路径重新钉形状。
 
 用法（台架经 ZcodeHost 类调用；独立冒烟）：
@@ -43,6 +50,11 @@ _PREF = {"appControlEnabled": False,
          "nativeSearchEnhancementsEnabled": False}
 
 
+class TurnTimeout(RuntimeError):
+    """轮次在时限内没等到最终回答。与断连不同：重试只会多起一个会话抢同一工作区，
+    所以台架对它不重试，直接按失败报。"""
+
+
 class ZcodeHost:
     """一个 app-server 进程管多个会话；每个会话独立 cwd/上下文。"""
 
@@ -59,6 +71,7 @@ class ZcodeHost:
                                      text=True, env=env)
         self.model = model or dict(MODEL_GPT_FLASH)
         self.lines = []
+        self._rid = 0  # 请求 id 计数器：实例内只增不减
         self._answered = set()
         self._closed = False
         self._reader = threading.Thread(target=self._read, daemon=True)
@@ -96,11 +109,20 @@ class ZcodeHost:
             pos = len(self.lines)
             time.sleep(0.3)
 
+    def _next_id(self) -> int:
+        """请求 id：实例内只增不减。app-server 的反请求 id 是「server-」开头的字符串，
+        数字 id 全是我们的——不复用，就不会拿错应答（2026-12-03 事故见文件头）。"""
+        self._rid = getattr(self, "_rid", 0) + 1
+        return self._rid
+
     def _rpc(self, rid, method, params, wait=20):
+        # 只认请求发出之后新到的行：self.lines 攒着整场评测的全部应答，从头扫会拿回
+        # 早先别的会话、同一个 id 的应答——判分落在模型还没干活或上一次尝试的产物上
+        start = len(self.lines)
         self._send_raw({"id": rid, "method": method, "params": params})
         end = time.time() + wait
         while time.time() < end:
-            for ln in self.lines:
+            for ln in self.lines[start:]:
                 try:
                     o = json.loads(ln)
                 except Exception:
@@ -117,14 +139,14 @@ class ZcodeHost:
         建好即切 yolo 权限模式（对齐 CLI -p 的缺省；否则写文件类工具调用会挂权限
         确认，无头侧没人应答就等于拒绝）。"""
         before = len(self.lines)
-        self._rpc(_next_id(self.lines), "session/create",
+        self._rpc(self._next_id(), "session/create",
                   {"workspace": {"workspacePath": str(cwd), "workspaceKey": str(cwd)}}, wait=10)
         end = time.time() + 15
         while time.time() < end:
             for ln in self.lines[before:]:
                 if "lifecycle" in ln and "sessionId" in ln:
                     sid = json.loads(ln)["params"]["sessionId"]
-                    self._rpc(_next_id(self.lines), "session/setMode",
+                    self._rpc(self._next_id(), "session/setMode",
                               {"sessionId": sid, "mode": "yolo"}, wait=10)
                     return sid
             time.sleep(0.2)
@@ -133,7 +155,7 @@ class ZcodeHost:
     def run_turn(self, sid, content, timeout=600):
         """发一轮并等到 assistant finish=stop/error。返回 {text, tokens, finish, model}。"""
         baseline = self._assistant_count(sid)
-        rid = _next_id(self.lines)
+        rid = self._next_id()
         r = self._rpc(rid, "session/send", {"sessionId": sid, "content": content}, wait=20)
         if r is None:
             raise RuntimeError("session/send 无应答")
@@ -146,10 +168,13 @@ class ZcodeHost:
             if done:
                 return last
             time.sleep(3)
-        raise RuntimeError(f"轮次 {timeout}s 未完成（宿主卡住或超时）")
+        # 超时是明确的失败，不是可以换会话重来的故障：那个会话还在跑（宿主不会因为客户端
+        # 不等了就停掉它），在同一工作区再起一个会话，两个会话抢着改同一批文件
+        # （2026-12-03 D03 工作区里出现过「技术方案_更新版.docx」）。时限给够，超了就报。
+        raise TurnTimeout(f"轮次 {timeout}s 未完成（模型还在跑或宿主卡住；时限按用例的 timeout 给）")
 
     def _messages(self, sid):
-        r = self._rpc(_next_id(self.lines), "session/messages", {"sessionId": sid}, wait=15)
+        r = self._rpc(self._next_id(), "session/messages", {"sessionId": sid}, wait=15)
         if r and "result" in r:
             return r["result"].get("messages", [])
         return []
@@ -175,7 +200,7 @@ class ZcodeHost:
 
     def set_model(self, sid):
         m = self.model
-        r = self._rpc(_next_id(self.lines), "session/setModel",
+        r = self._rpc(self._next_id(), "session/setModel",
                       {"sessionId": sid,
                        "model": {"providerId": m["providerId"], "modelId": m["modelId"],
                                  "options": {"reasoningLevel": m["reasoningLevel"]}}}, wait=15)
@@ -194,20 +219,6 @@ class ZcodeHost:
 
     def __exit__(self, *exc):
         self.close()
-
-
-def _next_id(lines):
-    """给请求挑一个不冲突的数字 id（扫现有行避免撞服务端 id）。"""
-    mx = 0
-    for ln in lines[-200:]:
-        try:
-            o = json.loads(ln)
-        except Exception:
-            continue
-        rid = o.get("id")
-        if isinstance(rid, int):
-            mx = max(mx, rid)
-    return mx + 1
 
 
 def main() -> int:

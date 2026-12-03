@@ -13,9 +13,14 @@
 引擎在 docx_toolkit.inspect_docx）：只出文字结论 + 一张表，不改变退出码——检查只负责发现，
 拦不拦是红线的事；用户要求修订才动文件。
 
+五种模式的结论行之前印一块「用户要求」（work/用户要求.md 的条目；没有这份文件不印，
+老工作区输出不变）：那份文件是 agent 写、agent 读的，脚本只负责复印到必经位置——
+长跑压缩、中断续写之后，每节自查都重看一遍。只复印，不解析意思、不判断照没照办。
+
 本模块同时是共用纯函数的落点（build_review / apply_review / build_dispatch 从这里
 import，依赖方向恒为 上游→本模块，禁止反向）：table_rows / _read / _resolve_source /
-_split_tables / _registry_payload / _parse_annotations / ID_RE / LNUM_RE。
+_split_tables / _registry_payload / _parse_annotations / ID_RE / LNUM_RE /
+load_user_rules / format_user_rules。
 
 依赖：python-docx。
 """
@@ -222,6 +227,73 @@ def scan_ai_flavor(name: str, labeled: list[tuple[str, str]]) -> list[str]:
 def _read(path: Path) -> str:
     """读文件文本；不存在返回空串（登记表缺失按各校验自己点名）。"""
     return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+
+# ---------------------------------------------------------------- 用户要求（复印）
+# work/用户要求.md 记的是用户明确表达的、关于这次标书怎么读/怎么分析/怎么写的要求
+# （口径在入口 references/stage-gates.md「用户要求」节）。这份文件 agent 写、agent 读；
+# 脚本只负责复印：五种模式结论行之前印一遍，build_dispatch 内联进批次提示词（子任务只拿
+# 那份说明书，看不到对话）。不解析意思、不检查照没照办；没有这份文件时什么都不印。
+# 条数超过 RULES_WARN（经验值，不是标定值）提醒合并：条目越多，子任务越读不进去。
+RULES_RELPATH = "用户要求.md"
+RULES_WARN = 30
+_RULE_BULLET = re.compile(r"^(?:[-*+]|\d+[.、)])\s+(.*)$")
+
+
+def load_user_rules(work: Path) -> list[tuple[str, str]]:
+    """读 work/用户要求.md → [(小节, 条目原文)]；没有文件、读不出或没有条目返回空表。
+
+    ## / ### 标题设小节名，# 标题清空；列表符（- * + 1.）起一条，其余非空行并入上一条
+    （续行）；第一个标题之前的说明文字不读。先按 UTF-8（去 BOM）读，失败退 GB18030——
+    用户在中文 Windows 的记事本里改过这份文件，不能让整个校验跟着崩。
+    """
+    path = Path(work) / RULES_RELPATH
+    try:
+        if not path.is_file():
+            return []
+        raw = path.read_bytes()
+    except OSError:
+        return []
+    text = ""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = raw.decode("utf-16")  # 记事本「Unicode」另存的是带 BOM 的 UTF-16
+    else:
+        for enc in ("utf-8-sig", "gb18030"):
+            try:
+                text = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            text = raw.decode("utf-8-sig", errors="replace")
+    rules: list[tuple[str, str]] = []
+    group = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("##"):
+            group = line.lstrip("#").strip()
+            continue
+        if line.startswith("#"):
+            group = ""
+            continue
+        m = _RULE_BULLET.match(line)
+        if m:
+            if m.group(1).strip():
+                rules.append((group, m.group(1).strip()))
+        elif rules:
+            rules[-1] = (rules[-1][0], f"{rules[-1][1]} {line}")
+    return rules
+
+
+def format_user_rules(rules: list[tuple[str, str]], head: str) -> str:
+    """把条目排成一块回显文字；首行由调用方给（check_writing 与 build_dispatch 的说法不同）。"""
+    lines = [head]
+    lines += [f"  · {(f'[{group}] ') if group else ''}{text}" for group, text in rules]
+    if len(rules) > RULES_WARN:
+        lines.append(f"  ⚠️ 超过 {RULES_WARN} 条——同一意思合并、只管一次的删掉；条目越多，子任务越读不进去")
+    return "\n".join(lines)
 
 
 def _resolve_source(cell: str, last_file: str) -> tuple[str, str, int | None]:
@@ -1178,6 +1250,8 @@ def main() -> None:
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"文档检查未能执行（{type(exc).__name__}），金额与版式请人工核对")
 
+    # 用户要求复印：五种模式都带，放在结论行之前（结论仍是末行——模型爱 tail，末行不让位）
+    rules = load_user_rules(work)
     if args.json:
         out = Path(args.json)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -1187,6 +1261,7 @@ def main() -> None:
                      else "analysis" if args.analysis else "outline" if args.outline
                      else "global"),
             "issues": issues, "warnings": warnings, "findings": findings,
+            "user_rules": [{"group": g, "text": t} for g, t in rules],
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"[结果已落盘] {out}")
 
@@ -1197,6 +1272,12 @@ def main() -> None:
         # 表格直接可转述给用户（位置／问题／依据／确定还是疑似），定位行供修订时取坐标
         print()
         print(format_findings(findings, n_files, scope))
+    if rules:
+        print()
+        print(format_user_rules(
+            rules, f"〔用户要求〕{len(rules)} 条（用户对这次标书明确提的要求，照办；与招标文件"
+                   "硬要求冲突时以招标文件为准"
+                   + ("；收尾汇报里原样列给用户" if is_global else "") + "）。"))
     if not issues:
         print(f"[校验通过] 红线与承诺校验无问题；文档检查查出 {len(findings)} 处，见上表"
               "（不阻断流程，随收尾汇报交给用户处置）" if findings else "[校验通过] 全部合规")
