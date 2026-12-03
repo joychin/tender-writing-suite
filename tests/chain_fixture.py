@@ -32,6 +32,12 @@ BUYER = "云澜市大数据管理局"
 VENDOR = "星灵创科科技有限公司"
 
 PARSE = [sys.executable, "-B", str(ROOT / "tender-analysis" / "scripts" / "parse_document.py")]
+TK = [sys.executable, "-B", str(ROOT / "tender-docx" / "scripts" / "docx_toolkit.py")]
+
+# 附件后补场景（evals D04／chain_smoke C19）：没料的附件壳节 + 用户补发的证书图
+ATTACH_SECTION = "附件：资质证书复印件"
+CERT_NAME = "ISO9001 质量管理体系认证证书"
+CERT_PNG = "iso9001.png"   # 放工作目录根目录——不为它新增目录（目录名不新增汉字，用户 2026-12-03 定）
 
 
 def build_tender(path: Path) -> None:
@@ -324,3 +330,108 @@ def seed(base: Path, tender_name: str = "招标文件.docx") -> dict:
     """一键造完整基线工作区（解析 + 全部语义产物）。评测台架用；链路电池分两段用。"""
     s = seed_parse(base, tender_name)
     return seed_artifacts(s)
+
+
+def _iso_env(base: Path) -> dict:
+    """夹具调引擎时的环境隔离：版式/资料登记目录指到空目录——不读本机真实的登记
+    （与 chain_smoke._env 同口径）。"""
+    empty = base / "_registry_iso"
+    for d in ("layout", "material"):
+        (empty / d).mkdir(parents=True, exist_ok=True)
+    return dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
+                TENDER_LAYOUT_HOME=str(empty / "layout"),
+                TENDER_MATERIAL_HOME=str(empty / "material"))
+
+
+def _tk(base: Path, *a) -> tuple[int, str]:
+    """真跑 docx_toolkit（带登记隔离），返回 (退出码, 输出)。"""
+    r = subprocess.run(TK + [str(x) for x in a], capture_output=True, text=True,
+                       errors="replace", env=_iso_env(base))
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def _body_file(base: Path, name: str, blocks: list) -> Path:
+    p = base / f"{name}.json"
+    p.write_text(json.dumps(blocks, ensure_ascii=False), encoding="utf-8")
+    return p
+
+
+def _make_cert_png(path: Path) -> None:
+    """造证书图（用户补发的材料）：Pillow 惰性生成，缺了直接失败不跳过。"""
+    from PIL import Image, ImageDraw
+    path.parent.mkdir(parents=True, exist_ok=True)
+    im = Image.new("RGB", (1200, 850), "white")
+    d = ImageDraw.Draw(im)
+    d.rectangle([40, 40, 1159, 809], outline=(0, 0, 0), width=6)
+    d.text((120, 120), "ISO 9001 (fixture)", fill=(0, 0, 0))
+    im.save(str(path))
+
+
+def seed_supplement(base: Path) -> dict:
+    """附件后补场景的预置（evals D04／chain_smoke C19）：第一版整本已交付 + 一个没料的
+    附件壳节 + 用户补发的证书图。
+
+    在 stage5 基线上把目录树/写作指引裁到「封面、目录、技术方案、附件」四个节点（不带
+    TPL，格式件红线比对不介入）；节与整本都真跑命令建出来——壳节的「待补」批注挂在
+    贴入位行上，与 section-writing「全无命中→建壳节」的形态一致。返回句柄多带
+    book（整本路径）/attach（壳节路径）/png（证书图路径）。"""
+    s = seed(base)
+    work = s["work"]
+    open_panel(work)
+    a = work / "analysis"
+    p = a / "requirements-business.md"
+    p.write_text(p.read_text(encoding="utf-8")
+                 + f"| 资格要求：投标人须具有有效的 {CERT_NAME}，投标文件中附证书复印件并加盖公章"
+                   "（MAND-02） | 招标文件.docx 第三章 |\n", encoding="utf-8")
+    p = a / "disqualification.md"
+    p.write_text(p.read_text(encoding="utf-8")
+                 + f"| DQ-02 | 未按格式要求提供 {CERT_NAME}复印件的，作无效投标处理"
+                   " | 高 | 附件位贴证书复印件并加盖公章 |\n", encoding="utf-8")
+    (work / "outline" / "tender-response-docs.md").write_text(
+        "# 响应文件：投标文件\n\n## 目录\n"
+        f"- 封面\n- 目录\n- 技术方案\n- {ATTACH_SECTION}\n\n"
+        "## 来源标注\n"
+        f"- 技术方案 :: SCORE-02\n- {ATTACH_SECTION} :: MAND-02\n\n"
+        "## 目录说明\n"
+        "- 封面 :: 交付形态=正文编写 | 归位理由=投标文件惯例封面 | 理由来源= | 概述=项目名/投标人/日期\n"
+        "- 目录 :: 交付形态=模板或附件填充 | 归位理由=目录页（合册机械生成，不写节文件）"
+        " | 理由来源= | 概述=每册章节清单页\n"
+        "- 技术方案 :: 交付形态=正文编写 | 归位理由=响应项 | 理由来源=SCORE-02 | 概述=技术方案\n"
+        f"- {ATTACH_SECTION} :: 交付形态=模板或附件填充 | 归位理由=资格证明材料"
+        f" | 理由来源=MAND-02 | 概述=证书复印件张贴\n",
+        encoding="utf-8")
+    (work / "body" / "写作指引.md").write_text(
+        "| 节 | 模式 | 依据 | 素材 | 图示 | 缺口/备注 |\n|---|---|---|---|---|---|\n"
+        "| 封面 | 推理撰写 | — | — | — | 排版页：项目名/册名/投标人/日期；投标人值走承诺清单 |\n"
+        "| 目录 | — | — | — | — | 目录页：合册机械生成，不建节 |\n"
+        "| 技术方案 | — | SCORE-02 | — | — | — |\n"
+        f"| {ATTACH_SECTION} | — | MAND-02 | — | — | 物理附件：【缺：{CERT_NAME}】扫描件，待用户提供 |\n",
+        encoding="utf-8")
+    write_decisions(work, gates=("G1", "G2", "G3", "G4", "G6"))
+    body = work / "body"
+    attach = body / f"{ATTACH_SECTION}.docx"
+    steps = [
+        ("create", body / "封面.docx", "--title", "封面", "--body",
+         _body_file(base, "b-cover", [{"text": PROJECT, "style": "cover-title"},
+                                       {"text": f"投标人：{VENDOR}", "style": "cover-sub"}])),
+        ("create", body / "技术方案.docx", "--title", "技术方案", "--body",
+         _body_file(base, "b-tech", [
+             {"text": "本项目工期为 90 日历天，自合同签订之日起算，投入项目团队 12 人，"
+                      "覆盖数据标注、质检校验与交付验收全过程。"},
+             {"text": "投标报价 1980000 元（含税），包含数据标注服务与实施与验收服务两部分费用。"}])),
+        ("create", attach, "--title", ATTACH_SECTION, "--body",
+         _body_file(base, "b-slot", [{"text": f"（此处贴入：{CERT_NAME}复印件，加盖公章）"}])),
+        ("comment", attach, "--para", "P2", "--text",
+         f"待补：{CERT_NAME}扫描件——请用户提供原件图片，贴入后销号"),
+    ]
+    for step in steps:
+        code, out = _tk(base, *step)
+        assert code == 0, f"预置 {step[0]} 失败：{out[:400]}"
+    png = base / CERT_PNG
+    _make_cert_png(png)
+    code, out = _tk(base, "assemble", "--work", work)
+    assert code == 0, f"预置合册失败：{out[:400]}"
+    build_pages(work)
+    s["book"] = next(iter(base.glob("投标文件-*.docx")))    # 成品落工作目录根目录（work/ 的上一级）
+    s["attach"], s["png"] = attach, png
+    return s

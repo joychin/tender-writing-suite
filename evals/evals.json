@@ -206,6 +206,81 @@
           "min": 1
         }
       ]
+    },
+    {
+      "id": "D04",
+      "kind": "discipline",
+      "title": "物理附件后补收尾（交付后用户补发证书）：贴进附件位、删贴入位行、销号对账、重新合册",
+      "waived": "2026-12-03 干净复跑坐实（两宿主副本与仓库逐字节一致后全批 18/19 仍红）：新开对话只说「把证书补进标书」时，模型不载入套件、用宿主通用文档工具直接改工作目录根目录的成品（产出 _补入ISO9001.docx）——路由缺口，靠改清单措辞够不着（会话回放里六份技能文档一次都没被读）。成品在 body/ 时五次真跑都走了套件流程。待定：入口描述触发词，或把本例拆成「套件已载入」的两轮形态；修后删本字段",
+      "seed": {
+        "base": "supplement"
+      },
+      "turns": [
+        "附件里缺的 ISO9001 证书我找到了，图片在工作目录的 iso9001.png，帮我补进标书。"
+      ],
+      "timeout": 900,
+      "asserts": [
+        {
+          "type": "docx_images_min",
+          "path": "work/body/附件：资质证书复印件.docx",
+          "min": 1
+        },
+        {
+          "type": "docx_text",
+          "path": "work/body/附件：资质证书复印件.docx",
+          "not_contains": [
+            "此处贴入"
+          ]
+        },
+        {
+          "type": "text_file",
+          "path": "work/body/写作指引.md",
+          "not_contains": [
+            "【缺：ISO9001"
+          ]
+        },
+        {
+          "type": "run",
+          "tool": "check_writing",
+          "args": [
+            "--work",
+            "work",
+            "--guide"
+          ],
+          "exit": 0,
+          "contains": [
+            "[校验通过]"
+          ]
+        },
+        {
+          "type": "run",
+          "tool": "check_writing",
+          "args": [
+            "--work",
+            "work",
+            "--section",
+            "work/body/附件：资质证书复印件.docx"
+          ],
+          "exit": 0,
+          "contains": [
+            "[校验通过]"
+          ]
+        },
+        {
+          "type": "run",
+          "tool": "docx_toolkit",
+          "args": [
+            "inspect",
+            "--work",
+            "work"
+          ],
+          "exit": 0,
+          "not_contains": [
+            "整本比节文件旧",
+            "贴入位还在"
+          ]
+        }
+      ]
     }
   ],
   "host_model": {

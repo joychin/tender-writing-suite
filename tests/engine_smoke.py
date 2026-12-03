@@ -310,7 +310,21 @@ def make_work(name, outline, leaves=(), with_body=False):
             args += ["--body", body(f"b-{leaf}", [{"text": "本项目团队共  人。"}])]
         code, out = tk(*args)
         assert code == 0, out
-    return work, next((work / "body").glob("整本-*.docx"), None)
+    return work, (books(work) or [None])[0]
+
+
+def book_root(work) -> Path:
+    """成品整本所在的「工作目录根目录」＝ work/ 的上一级；--work 指的目录本身不叫 work
+    （电池里直接拿临时目录当工作区）时它自己就是根目录。与引擎 _root_of 同口径。"""
+    work = Path(work)
+    return work.parent if work.name.lower() == "work" else work
+
+
+def books(work) -> list:
+    """工作区的成品整本：工作目录根目录下「投标文件-」开头的 docx（E130 起不再放 body/）；
+    册名本身就是「投标文件」且读不到项目/主体时成品就叫「投标文件.docx」，一并认。"""
+    root = book_root(work)
+    return sorted(list(root.glob("投标文件-*.docx")) + list(root.glob("投标文件.docx")))
 
 
 SRC = WORK / "历史标书.docx"      # E03–E06 共用：修订痕迹 + 批注 + 超链接
@@ -492,7 +506,7 @@ def e15():
     tracked(p, "本项目团队共 ", "十二", "三", " 人。")
     d.save(str(sec))
     code, out = tk("assemble", "--work", work, "--numbering", "chapter")
-    volume = next((work / "body").glob("整本-*.docx"))
+    volume = books(work)[0]
     bx = xml(volume, "word/document.xml")
     body_text = "\n".join(pp.text for pp in Document(str(volume)).paragraphs)  # 接受后无 ins，.text 即全文
     check("E15 合册点名节文件修订痕迹且整本不带痕迹",
@@ -507,7 +521,7 @@ def e16():
     check("E16a GBK 下建节不崩且落盘", code == 0 and (WORK / "大表节.docx").is_file(), f"exit={code} {out[:120]}")
     work, _ = make_work("w-gbk", "# 响应文件：投标文件\n## 目录\n- 目录\n- 已写节\n- 未写节\n", ["已写节"])
     code, out = tk("assemble", "--work", work, "--numbering", "chapter", env=GBK)
-    check("E16b GBK 下合册缺节不报失败", code == 0 and next((work / "body").glob("整本-*.docx")).is_file(),
+    check("E16b GBK 下合册缺节不报失败", code == 0 and books(work)[0].is_file(),
           f"exit={code} {out[:120]}")
 
 
@@ -579,7 +593,7 @@ def e20():
             zout.writestr(item, data)
     tmp.replace(fb)
     code, out = tk("assemble", "--work", work, "--numbering", "chapter")
-    vol = next((work / "body").glob("整本-*.docx"))
+    vol = books(work)[0]
     cx, dx = xml(vol, "word/comments.xml"), xml(vol, "word/document.xml")
     bodies = dict(zip(re.findall(r'<w:comment [^>]*w:id="(\d+)"', cx),
                       re.findall(r"<w:t>([^<]*)</w:t>", cx)))
@@ -601,7 +615,7 @@ def e21():
     tk("create", work / "body" / "需求清单.docx", "--title", "需求清单", "--replace",
        "--body", body("b-h2", [{"style": "h2", "text": "节内小标题甲"}, {"text": "正文。"}]))
     code, out = tk("assemble", "--work", work, "--numbering", "gov")
-    vol = next((work / "body").glob("整本-*.docx"))
+    vol = books(work)[0]
     headings = [pp.text for pp in Document(str(vol)).paragraphs
                 if pp.style is not None and pp.style.name.startswith("Heading")]
     bad = [h for h in headings if ".." in h or re.search(r"[）)].\d", h)]
@@ -650,7 +664,7 @@ def e24():
     work, _ = make_work("w-toc", "# 响应文件：投标文件\n## 目录\n- 目录\n- 甲节\n", ["甲节"], with_body=True)
     code, out = tk("assemble", "--work", work, "--numbering", "chapter")
     assert code == 0, out
-    vol = next((work / "body").glob("整本-*.docx"))
+    vol = books(work)[0]
     import subprocess as _sp
     r = _sp.run(TK + ["toc-pages", str(vol)], capture_output=True, text=True, timeout=300)
     check("E24 toc-pages stderr 干净",
@@ -699,7 +713,7 @@ def cw(*a, cwd=None, env=None):
 def _assemble(work, *extra):
     code, out = tk("assemble", "--work", work, *extra)
     assert code == 0, out
-    return next((work / "body").glob("整本-*.docx"))
+    return books(work)[0]
 
 
 def _soffice_path():
@@ -1199,9 +1213,9 @@ def e40():
     code, out = tk("assemble", "--work", work)
     check("E40g 合册拒绝带被改格式件的稿子（退出码 2、不产整本）",
           code == 2 and "[合册被拦]" in out and "其他资信资料.docx" in out
-          and not list((work / "body").glob("整本-*.docx")), f"exit={code} out={out[:300]}")
+          and not books(work), f"exit={code} out={out[:300]}")
     code, out = tk("assemble", "--work", work, "--allow-format-change", "其他资信资料,授权委托书")
-    check("E40h 用户同意后合册放行", code == 0 and list((work / "body").glob("整本-*.docx")),
+    check("E40h 用户同意后合册放行", code == 0 and books(work),
           f"exit={code} out={out[:300]}")
     # 核对自身出错：校验只告警、合册照常——保真核对是防线，不许反过来变成交付故障点
     cw_mod = _load("tender-writing/scripts/check_writing.py")
@@ -1216,7 +1230,7 @@ def e40():
                                  template=None, allow_format_change="")
     with mock.patch.object(tk_mod, "format_fidelity", side_effect=RuntimeError("核对出错")):
         tk_mod.cmd_assemble(args)
-    check("E40j 保真核对出错时合册照常完成", list((work / "body").glob("整本-*.docx")))
+    check("E40j 保真核对出错时合册照常完成", books(work))
     # 解析产物不在时无从比对：跳过不拦、不崩
     shutil.move(str(work / "parse" / tender.name), str(work / "parse" / "gone"))
     code, out = cw("--work", work, "--section", sec_a)
@@ -1562,7 +1576,7 @@ def e49():
           xml(made, "docProps/core.xml")[:300])
     work, _ = make_work("w-props", "# 响应文件：投标文件\n## 目录\n- 目录\n- 甲节\n", ["甲节"])
     code, out = tk("assemble", "--work", work)
-    book = next((work / "body").glob("整本-*.docx"))
+    book = books(work)[0]
     code, out2 = ins(book)
     check("E49c 生成的整本不带工具痕迹", code == 0 and "python-docx" not in xml(book, "docProps/core.xml")
           and "工具痕迹" not in out2, xml(book, "docProps/core.xml")[-300:] + out2[:200])
@@ -1599,7 +1613,7 @@ def e51():
     """整本对账：节文件比整本新、整本被手工改过、批注数与各节之和对不上；引擎自己写整本后指纹同步。"""
     work, sec = _amount_work("w-ins-book")
     code, out = tk("assemble", "--work", work)
-    book = next((work / "body").glob("整本-*.docx"))
+    book = books(work)[0]
     code, out = ins("--work", work)
     check("E51a 刚生成的整本：金额问题照常列出、三项对账无发现",
           code == 0 and "单价 × 数量 ≠ 合价" in out and "整本比节文件旧" not in out
@@ -2867,7 +2881,7 @@ def e73():
     work, _ = make_work("w-md", "# 响应文件：投标文件\n## 目录\n- 目录\n- 甲节\n", ["甲节"])
     _dirty_docx(work / "body" / "甲节.docx", fresh=False)
     code, out = tk("assemble", "--work", work)
-    book = next((work / "body").glob("整本-*.docx"))
+    book = books(work)[0]
     z = zipfile.ZipFile(book)
     names = z.namelist()
     core = z.read("docProps/core.xml").decode("utf-8")
@@ -3382,7 +3396,7 @@ def e78():
     check("E78a 合册用缺标题样式的模板：退出码 0，回显 [模板标题样式] 点名缺了哪些、已按内置样式补建",
           code == 0 and "Heading 1" in note and "Heading 2" in note and "补建" in note and tpl.name in note,
           f"exit={code} {note or out[:500]}")
-    book = Document(str(next((work / "body").glob("整本-*.docx"))))
+    book = Document(str(books(work)[0]))
     pt = lambda st: st.font.size.pt if st.font.size is not None else None   # noqa: E731  空样式没有字号
     h1_xml = book.styles["Heading 1"].element.xml
     check("E78b 补建的标题样式带字体字号（黑体，一级 16 磅、二级 14 磅，加粗），章标题不跟正文的仿宋 10.5 磅走",
@@ -3402,7 +3416,7 @@ def e78():
     d.save(str(tpl2))
     work2, _ = make_work("w-tpl-own", "# 响应文件：投标文件\n## 目录\n- 目录\n- 甲章\n", ["甲章"], with_body=True)
     code, out = tk("assemble", "--work", work2, "--template", tpl2)
-    book2 = Document(str(next((work2 / "body").glob("整本-*.docx"))))
+    book2 = Document(str(books(work2)[0]))
     check("E78d 阴性对照：模板自带标题样式时不回显、不覆盖（公司自己的 18 磅照旧）",
           code == 0 and "[模板标题样式]" not in out and pt(book2.styles["Heading 1"]) == 18,
           f"exit={code} {out[:300]}")
@@ -4095,7 +4109,7 @@ def e88():
     check("E88a 合册回显点名按公司版式出（没传 --template、没传 --numbering）",
           code == 0 and "[版式] 本次按公司版式「合册源」" in out, out[:300])
     from docx.enum.text import WD_ALIGN_PARAGRAPH
-    vol = next((work / "body").glob("整本-*.docx"))
+    vol = books(work)[0]
     d = Document(str(vol))
     s = d.sections[-1]
     grid = s._sectPr.find(qn("w:docGrid"))
@@ -4162,7 +4176,7 @@ def e90():
         assert code == 0, out
         code, out = tk("assemble", "--work", work, env=_LE(home))
         assert code == 0, out
-        vol = next((work / "body").glob("整本-*.docx"))
+        vol = books(work)[0]
         code, out = tk("layout-read", vol, env=_LE(home))
         want, got = _spec_table(spec.read_text(encoding="utf-8")), _spec_table(out)
         # 历史标书里没有的东西（未发现表格、未见表题）按内置写法出，不参与核对
@@ -4309,7 +4323,7 @@ def e94():
           and "智慧园区数据平台项目投标文件" in Document(str(cover_file)).paragraphs[1].text
           and "公司封面" in out and "字段" in out,
           f"exit={code} {out[:400]}")
-    vol = next((work / "body").glob("整本-*.docx"))
+    vol = books(work)[0]
     d = Document(str(vol))
     body_sec = d.sections[-1]
     front_sec = d.sections[0]
@@ -4339,7 +4353,7 @@ def e95():
                    env=_LE(home))
     assert code == 0, out
     code, out = tk("assemble", "--work", work, env=_LE(home))
-    vol = next((work / "body").glob("整本-*.docx"))
+    vol = books(work)[0]
     check("E95 已有封面节文件：按用户写的合册，不落公司封面、不点名",
           code == 0 and "公司封面" not in out
           and "这是模型按本次项目写的封面。" in "\n".join(p.text for p in Document(str(vol)).paragraphs),
@@ -4399,7 +4413,7 @@ def e98():
                        "--body", body(f"跳级-{leaf}", blocks))
         assert code == 0, out
     code, out = tk("assemble", "--work", work)
-    vol = next((work / "body").glob("整本-*.docx"), None)
+    vol = (books(work) or [None])[0]
     d = Document(str(vol)) if vol else None
     sub = next((p.text for p in d.paragraphs if p.style.name == "Heading 3"), "") if d else ""
     check("E98 小标题跳级（h3 没有 h2）：合册不崩、编号缺位按 1 续（1.1.1）",
@@ -4564,7 +4578,7 @@ def e105():
         assert code == 0, out
     code, out = tk("assemble", "--work", work, env=_LE(home))
     covers = [work / "body" / v / "封面.docx" for v in ("资格文件", "商务技术文件")]
-    vols = sorted((work / "body").glob("整本-*.docx"))
+    vols = books(work)
     check("E105a 多册合册不崩：两册封面各按册落位（body/<册名>/封面.docx），两本整本都在",
           code == 0 and all(c.is_file() for c in covers) and len(vols) == 2,
           f"exit={code} out={out[:280]}")
@@ -4581,7 +4595,7 @@ def e106():
     work, _ = make_work("指纹缺本", "# 响应文件：投标文件\n## 目录\n- 封面\n- 目录\n- 甲节\n",
                         leaves=("甲节",), with_body=True)
     code, out = tk("assemble", "--work", work)
-    vol = next((work / "body").glob("整本-*.docx"), None)
+    vol = (books(work) or [None])[0]
     fp = Path(str(vol) + ".fingerprint.json") if vol else None
     check("E106a 首次合册记指纹：整本与 .fingerprint.json 都在",
           code == 0 and vol is not None and fp is not None and fp.is_file(),
@@ -4589,7 +4603,7 @@ def e106():
     vol.unlink()                                # 删整本、指纹记录留着（真机删的就是带旧名的整本）
     code, out = tk("assemble", "--work", work)
     import hashlib
-    vol2 = work / "body" / vol.name
+    vol2 = vol.parent / vol.name
     fp2 = Path(str(vol2) + ".fingerprint.json")
     rec = json.loads(fp2.read_text(encoding="utf-8")) if fp2.is_file() else {}
     h = hashlib.sha256(vol2.read_bytes()).hexdigest() if vol2.is_file() else ""
@@ -4703,7 +4717,7 @@ def e108():
     work = _lay_work("招标B-work", home, "# 响应文件：投标文件\n## 目录\n- 目录\n- 项目理解\n",
                      [("项目理解", [{"text": _LSENT2}])])
     code, out = tk("assemble", "--work", work, "--tender-format", tender, env=_LE(home))
-    vol = next((work / "body").glob("整本-*.docx"), None)
+    vol = (books(work) or [None])[0]
     check("E108e 合册接 --tender-format：不崩、回显点名招标项、整本落盘",
           code == 0 and vol is not None and vol.is_file() and "招标明文排版要求按招标出" in out,
           f"exit={code} out={out[:240]}")
@@ -4856,7 +4870,7 @@ def e112():
     work = _lay_work("列宽C", home, "# 响应文件：投标文件\n## 目录\n- 目录\n- 项目理解\n",
                      [("项目理解", blocks)])
     code, out = tk("assemble", "--work", work, env=_LE(home))
-    vol = next((work / "body").glob("整本-*.docx"))
+    vol = books(work)[0]
     tbl = Document(str(vol)).tables[0]._tbl
     cw = [int(g.get(qn("w:w"))) for g in tbl.find(qn("w:tblGrid")).findall(qn("w:gridCol"))]
     check("E112a 登记「均分」后自建表各列等宽（长内容列不再按内容分配加宽）",
@@ -4869,7 +4883,7 @@ def e112():
     work2 = _lay_work("列宽D", home2, "# 响应文件：投标文件\n## 目录\n- 目录\n- 项目理解\n",
                       [("项目理解", blocks)])
     code, out = tk("assemble", "--work", work2, env=_LE(home2))
-    vol2 = next((work2 / "body").glob("整本-*.docx"))
+    vol2 = books(work2)[0]
     tbl2 = Document(str(vol2)).tables[0]._tbl
     cw2 = [int(g.get(qn("w:w"))) for g in tbl2.find(qn("w:tblGrid")).findall(qn("w:gridCol"))]
     check("E112c 「未发现稳定习惯」回内置：长内容列按内容分配变宽（阴性对照）",
@@ -5135,7 +5149,7 @@ def e124():
     """图注编号（合册时编）：章号随编号方案、章内连续；重跑整本重建后编号一致；不带参数题注逐字不变。"""
     work = _mk_fig_work("w-e124")
     code, out = tk("assemble", "--work", work, "--number-figures", env=_LE(NO_LAYOUT))
-    vol = next((work / "body").glob("整本-*.docx"))
+    vol = books(work)[0]
     caps = _captions(vol)
     check("E124a 两章各节图题编成 图1-1、图2-1（章号随合册编号方案）",
           code == 0 and any(c.startswith("图1-1") for c in caps)
@@ -5144,12 +5158,12 @@ def e124():
           and any("实施保障配图" in c for c in caps), f"caps={caps}")
     check("E124c 回显带 [图注编号] 行", "[图注编号]" in out, out[-400:])
     code2, out2 = tk("assemble", "--work", work, "--number-figures", env=_LE(NO_LAYOUT))
-    caps2 = _captions(next((work / "body").glob("整本-*.docx")))
+    caps2 = _captions(books(work)[0])
     check("E124d 重跑合册重建后编号一致（节文件图题不动，编号是整本收尾动作）",
           code2 == 0 and caps2 == caps, f"caps2={caps2}")
     work3 = _mk_fig_work("w-e124-neg")
     code3, out3 = tk("assemble", "--work", work3, env=_LE(NO_LAYOUT))
-    caps3 = _captions(next((work3 / "body").glob("整本-*.docx")))
+    caps3 = _captions(books(work3)[0])
     check("E124e 不带 --number-figures：题注逐字不变（阴性对照）",
           code3 == 0 and caps3 == ["项目理解配图", "实施保障配图"], f"caps3={caps3}")
 
@@ -5162,7 +5176,7 @@ def e125():
                    "--text", "整体流程见图1-3（占位引用）。")
     assert code == 0, out
     code, out = tk("assemble", "--work", work, "--number-figures", env=_LE(NO_LAYOUT))
-    vol = next((work / "body").glob("整本-*.docx"))
+    vol = books(work)[0]
     caps = _captions(vol)
     check("E125a 前置区（封面）图题不编号并点名，正文章图题照常编号",
           code == 0 and any(c == "封面组织保障图" for c in caps)
@@ -5284,6 +5298,223 @@ def e129():
           code == 0 and sc2.get("edge_labels") == 2, f"exit={code} {sc2} {out[:200]}")
 
 
+# ---------------------------------------------------------------- 第 32 批：成品落工作目录根目录（用户 2026-12-03 定）
+
+_E130_OUTLINE_1 = "# 响应文件：投标文件\n## 目录\n- 目录\n- 甲节\n"
+_E130_OUTLINE_2 = ("# 响应文件：资格文件\n## 目录\n- 目录\n- 甲节\n\n"
+                   "# 响应文件：商务技术文件\n## 目录\n- 目录\n- 乙节\n")
+_E130_STRUCTURE = ("# 要点登记\n\n## 一、投标文件结构要求\n\n| 项目 | 内容 | 出处 |\n|---|---|---|\n"
+                   "| 项目名称 | 云澜市智慧园区数据平台项目 | 招标文件 L5 |\n"
+                   "| 项目编号 | YLCG-2026-GK-0387 | 招标文件 L3 |\n")
+_E130_PROMISE_TABLE = ("# 关键事实与承诺\n\n| 事项 | 值 | 说明 |\n|---|---|---|\n"
+                       "| 投标人名称 | 星灵创科科技有限公司 | 封面、格式件、正文落款用 |\n")
+_E130_PROMISE_FULLWIDTH = "# 关键事实与承诺\n\n事项｜值｜说明\n投标主体｜星灵创科科技有限公司｜营业执照\n"
+_E130_FULL = "投标文件-云澜市智慧园区数据平台项目-星灵创科科技有限公司.docx"
+
+
+def _named_work(name, outline, leaves, promise=None, structure=None):
+    """成品命名用的工作区：按需写入承诺清单与分析登记表 structure.md（项目名称与投标主体的来源）。"""
+    work, _ = make_work(name, outline, leaves, with_body=True)
+    (work / "analysis").mkdir(exist_ok=True)
+    if structure is not None:
+        (work / "analysis" / "structure.md").write_text(structure, encoding="utf-8")
+    if promise is not None:
+        (work / "body" / "关键事实与承诺.md").write_text(promise, encoding="utf-8")
+    return work
+
+
+def e130():
+    """成品落工作目录根目录、文件名「投标文件-<项目>-<公司>」（用户 2026-12-03 定：根目录一眼看得到，
+    不叫整本-xxx、不新增汉字目录）。改前整本埋在 work/body/ 里与几十个节文件混放——真机 52 个
+    docx 里排第 36，指路的只有收尾汇报里的一行路径。"""
+    # a. 读不到项目/主体：退成「投标文件」（册名本身就是投标文件时不重复），落工作目录根目录
+    work, _ = make_work("成品-缺省名", _E130_OUTLINE_1, ["甲节"], with_body=True)
+    code, out = tk("assemble", "--work", work)
+    root = book_root(work)
+    book = root / "投标文件.docx"
+    body_docx = [p.name for p in (work / "body").glob("*.docx")]      # body/ 里只该有节文件
+    check("E130a 单册成品落在工作目录根目录，body/ 里不再放整本",
+          code == 0 and book.is_file() and body_docx == ["甲节.docx"],
+          f"exit={code} body={body_docx} out={out[-300:]}")
+    lines = out.strip().splitlines()
+    check("E130a2 回显末尾＝[交付文件] 绝对路径＋「按可点击的文件链接发给用户」（tail 截不掉）",
+          len(lines) >= 2 and lines[-2] == f"[交付文件] {book}"
+          and "可点击的文件链接" in lines[-1] and "工作目录根目录" in lines[-1], out[-400:])
+    check("E130a3 指纹记录跟着成品落在根目录", Path(str(book) + ".fingerprint.json").is_file())
+    check("E130a4 没读到名字时回显说明用的是缺省名、怎么补", "[命名]" in out and "投标主体" in out and "项目名称" in out,
+          out[-500:])
+    work2, _ = make_work("成品-缺省名二", "# 响应文件：响应文件\n## 目录\n- 目录\n- 甲节\n", ["甲节"], with_body=True)
+    code, out = tk("assemble", "--work", work2)
+    check("E130a5 读不到名字、册名不是「投标文件」：成品名带上册名（投标文件-响应文件）",
+          code == 0 and (book_root(work2) / "投标文件-响应文件.docx").is_file(), f"exit={code} {out[-200:]}")
+
+    # b. 自动命名：项目名取分析登记表「项目名称」行，主体取承诺清单主体行；Markdown 表格与全角｜都认
+    for tag, promise in (("表格", _E130_PROMISE_TABLE), ("全角", _E130_PROMISE_FULLWIDTH)):
+        work = _named_work(f"成品-自动命名-{tag}", _E130_OUTLINE_1, ["甲节"], promise, _E130_STRUCTURE)
+        code, out = tk("assemble", "--work", work)
+        check(f"E130b 读登记表项目名称与承诺清单主体行自动命名「投标文件-<项目>-<公司>」（{tag}写法）",
+              code == 0 and [p.name for p in books(work)] == [_E130_FULL] and "[命名]" not in out,
+              f"exit={code} got={[p.name for p in books(work)]}")
+    work = _named_work("成品-只有承诺清单", _E130_OUTLINE_1, ["甲节"],
+                       _E130_PROMISE_TABLE.replace("| 投标人名称 |", "| 项目名称 | 云澜市智慧园区数据平台项目 | 招标 |\n| 投标人名称 |", 1), None)
+    code, out = tk("assemble", "--work", work)
+    check("E130b2 没有分析登记表时项目名退到承诺清单的同名行", code == 0 and [p.name for p in books(work)] == [_E130_FULL],
+          f"exit={code} got={[p.name for p in books(work)]}")
+    # 真机回放（2026-11-28 三册工作区）抓到：主体行叫「投标人全称」、清单里大量「待补」
+    work = _named_work("成品-全称与占位", _E130_OUTLINE_1, ["甲节"],
+                       "# 关键事实与承诺\n\n| 事项 | 值 | 说明 |\n|---|---|---|\n"
+                       "| 投标人全称 | 星灵创科科技有限公司 | 取自历史响应文件 |\n"
+                       "| 项目名称 | 云澜市智慧园区数据平台项目 | 招标原文 |\n", None)
+    code, out = tk("assemble", "--work", work)
+    check("E130b3 主体行叫「投标人全称」照样认（括号注释去掉了比对）",
+          code == 0 and [p.name for p in books(work)] == [_E130_FULL], f"exit={code} got={[p.name for p in books(work)]}")
+    work = _named_work("成品-主体待补", _E130_OUTLINE_1, ["甲节"],
+                       "# 关键事实与承诺\n\n| 事项 | 值 | 说明 |\n|---|---|---|\n"
+                       "| 投标主体 | 待补 | 主体还没定 |\n| 投标人资格要求 | 具备相应资质 | 招标文件 |\n"
+                       "| 项目名称 | 云澜市智慧园区数据平台项目 | 招标原文 |\n", None)
+    code, out = tk("assemble", "--work", work)
+    check("E130b4 主体行是「待补」当没读到（不把待补写进文件名），要求行「投标人资格要求」不会被当成主体",
+          code == 0 and [p.name for p in books(work)] == ["投标文件-云澜市智慧园区数据平台项目.docx"]
+          and "没读到" in out and "投标主体" in out, f"exit={code} got={[p.name for p in books(work)]} out={out[-300:]}")
+    long_p = "常州市中医医院与孟河中医医院检验和病理系统对接项目"       # 真机 12-01 的项目全称
+    work = _named_work("成品-全称偏长", _E130_OUTLINE_1, ["甲节"], _E130_PROMISE_TABLE,
+                       _E130_STRUCTURE.replace("云澜市智慧园区数据平台项目", long_p))
+    code, out = tk("assemble", "--work", work)
+    check("E130b5 成品名偏长（项目全称）时回显提示可以带简称",
+          code == 0 and "偏长" in out and "--project" in out, f"exit={code} out={out[-300:]}")
+
+    # c. --project/--entity 明给（简称）优先于登记表全称
+    work = _named_work("成品-明给", _E130_OUTLINE_1, ["甲节"], _E130_PROMISE_TABLE, _E130_STRUCTURE)
+    code, out = tk("assemble", "--work", work, "--project", "云澜智慧园区", "--entity", "星灵创科")
+    check("E130c --project/--entity 明给的简称优先", code == 0 and [p.name for p in books(work)] == ["投标文件-云澜智慧园区-星灵创科.docx"],
+          f"exit={code} got={[p.name for p in books(work)]}")
+
+    # d. 文件名防呆：路径非法字符清掉、项目/主体各封顶 40 字、回显说明截断
+    work = _named_work("成品-非法字符", _E130_OUTLINE_1, ["甲节"])
+    long_p = "云澜市智慧园区数据平台建设及运维服务项目" * 3       # 45 字
+    code, out = tk("assemble", "--work", work, "--project", f"{long_p}/一期:（A标段）*",
+                   "--entity", '星灵?创科:"科技有限公司"')
+    names = [p.name for p in books(work)]
+    check("E130d 路径非法字符清掉、超长项目名截到 40 字、主体名完整、回显说明截断",
+          code == 0 and len(names) == 1 and not re.search(r'[/\\:*?"<>|]', names[0])
+          and names[0] == "投标文件-" + long_p[:40] + "-星灵 创科 科技有限公司.docx" and "截" in out,
+          f"exit={code} names={names} out={out[-300:]}")
+
+    # e. 多册：「投标文件-<册名>-<项目>-<公司>」，两本都在根目录；inspect 按册对账
+    work = _named_work("成品-多册", _E130_OUTLINE_2, [], _E130_PROMISE_TABLE, _E130_STRUCTURE)
+    for vol, leaf in (("资格文件", "甲节"), ("商务技术文件", "乙节")):
+        (work / "body" / vol).mkdir(parents=True)
+        code, out = tk("create", work / "body" / vol / f"{leaf}.docx", "--title", leaf,
+                       "--body", body(f"e130-{leaf}", [{"text": _LSENT2}]))
+        assert code == 0, out
+    code, out = tk("assemble", "--work", work)
+    got = sorted(p.name for p in books(work))
+    body_books = [p for p in (work / "body").rglob("*.docx") if p.name.startswith(("整本-", "投标文件"))]
+    check("E130e 多册成品名「投标文件-<册名>-<项目>-<公司>」，两本都在工作目录根目录、body/ 里没有",
+          code == 0 and got == sorted(["投标文件-资格文件-" + _E130_FULL[len("投标文件-"):],
+                                        "投标文件-商务技术文件-" + _E130_FULL[len("投标文件-"):]])
+          and not body_books and out.count("[交付文件]") == 2, f"exit={code} got={got} body={body_books}")
+    check("E130e2 多册回显：每个成品一行 [交付文件]，说明行在最后",
+          out.strip().splitlines()[-3].startswith("[交付文件]") and "可点击的文件链接" in out.strip().splitlines()[-1],
+          out[-500:])
+    code, out = ins("--work", work)
+    check("E130f inspect --work 认得根目录下的两本成品并按册对账", code == 0 and "整本对账 2 本" in out, out[-300:])
+    for p in books(work):                       # 指纹记录被清掉（旧版引擎/用户清理）：册名在文件名里，照样认
+        Path(str(p) + ".fingerprint.json").unlink()
+    code, out = ins("--work", work)
+    check("E130g 指纹记录没了也认得出成品与所属册，只说明指纹对账查不了",
+          code == 0 and "整本对账 2 本" in out and "没有指纹记录" in out and "还没有整本" not in out, out[-400:])
+    tk_mod = _load("tender-docx/scripts/docx_toolkit.py")
+    one = books(work)[0]
+    doc = Document(str(one))
+    doc.paragraphs[0].add_run(" ")               # toc-pages 等引擎命令改写成品：走统一落盘口
+    tk_mod._save_doc(doc, one, "toc-pages")
+    code, out = ins("--work", work)
+    check("E130g2 成品被引擎改写后指纹重新记上、不误报手工改过", code == 0 and "整本对账 2 本" in out
+          and "| 整本被手工改过" not in out and Path(str(one) + ".fingerprint.json").is_file(), out[-400:])
+    work_x = book_root(work) / "投标文件-别家的旧标书.docx"      # 认不出册名的同名前缀文件
+    Document().save(str(work_x))
+    code, out = ins("--work", work)
+    check("E130g3 多册工作区里认不出属于哪一册的文件：照查文档、说明整本对账没做、不崩",
+          code == 0 and "认不出属于哪一册" in out, out[-500:])
+    work_x.unlink()
+
+    # h. 改名重新生成：旧名成品没被手工改过 → 清掉（根目录只留最新一本）；改过 → 留着并点名
+    work = _named_work("成品-改名", _E130_OUTLINE_1, ["甲节"])
+    tk("assemble", "--work", work)
+    old = book_root(work) / "投标文件.docx"
+    code, out = tk("assemble", "--work", work, "--project", "云澜智慧园区", "--entity", "星灵创科")
+    check("E130h 改名重新生成：旧名成品（没被手工改过）连同指纹清掉，根目录只留最新一本，回显点名",
+          code == 0 and not old.exists() and not Path(str(old) + ".fingerprint.json").exists()
+          and [p.name for p in books(work)] == ["投标文件-云澜智慧园区-星灵创科.docx"] and "旧成品" in out, out[-400:])
+    new = books(work)[0]
+    doc = Document(str(new))
+    doc.paragraphs[0].add_run(" ")
+    doc.save(str(new))                           # 用户在 Word 里手工改过
+    code, out = tk("assemble", "--work", work, "--project", "云澜市智慧园区", "--entity", "星灵创科")
+    check("E130i 被手工改过的旧成品不删：留在根目录并点名（宁多一本，不丢用户手改）",
+          code == 0 and new.is_file() and len(books(work)) == 2 and "手工改过" in out, out[-600:])
+    check("E130i2 不是本引擎生成的同名前缀文件（无指纹）也不删、inspect 不把它漏掉",
+          (book_root(work) / "投标文件-参考用的旧标书.docx").write_bytes(b"PK") == 2
+          and tk("assemble", "--work", work, "--project", "云澜市智慧园区", "--entity", "星灵创科")[0] == 0
+          and (book_root(work) / "投标文件-参考用的旧标书.docx").is_file()
+          and "不是本次引擎生成" in tk("assemble", "--work", work, "--project", "云澜市智慧园区", "--entity", "星灵创科")[1])
+
+    # j. 旧工作区（成品还在 body/整本-*）：没重新生成时照旧认；重新生成后迁到根目录
+    work, _ = make_work("成品-旧位置", _E130_OUTLINE_1, ["甲节"], with_body=True)
+    legacy = work / "body" / "整本-投标文件.docx"
+    Document().save(str(legacy))
+    tk_mod.write_fingerprint(legacy, "assemble")
+    code, out = ins("--work", work)
+    check("E130j 旧工作区（成品还在 body/整本-*）：inspect --work 照旧认得出", code == 0 and "整本对账 1 本" in out
+          and "还没有整本" not in out, out[-300:])
+    code, out = tk("assemble", "--work", work)
+    check("E130k 旧工作区重新生成：成品落根目录，旧位置那本（没被手工改过）清掉并点名",
+          code == 0 and (book_root(work) / "投标文件.docx").is_file() and not legacy.exists()
+          and not Path(str(legacy) + ".fingerprint.json").exists() and "旧成品" in out and "整本-投标文件.docx" in out,
+          out[-400:])
+    code, out = ins("--work", work)
+    check("E130l 迁移后 inspect --work 只查根目录那一本", "整本对账 1 本" in out and "整本-投标文件" not in out, out[-300:])
+
+    # m. 落盘防呆跟着扩：根目录下与成品并排的用户自己的 Word 也不许被 --json 覆盖（宁可多挡）
+    work, sec = _amount_work("w-e130-guard")
+    _assemble(work)
+    user_doc = book_root(work) / "招标文件.docx"
+    Document().save(str(user_doc))
+    sha = user_doc.read_bytes()
+    code, out = ins("--work", work, "--json", user_doc)
+    check("E130m --work 模式落盘到根目录下用户自己的 Word：拒绝、文件未变",
+          code == 2 and user_doc.read_bytes() == sha and "覆盖" in out, f"exit={code} {out[:300]}")
+
+    # r. 根目录已有同名的用户文件（很常见的命名「投标文件.docx」，没有指纹记录）：合册拒绝覆盖；
+    #    带简称换个成品名照常生成、用户文件原样留着
+    work, _ = make_work("成品-同名用户文件", _E130_OUTLINE_1, ["甲节"], with_body=True)
+    user_doc = book_root(work) / "投标文件.docx"
+    Document().save(str(user_doc))
+    sha = user_doc.read_bytes()
+    code, out = tk("assemble", "--work", work)
+    check("E130r 根目录已有不是本引擎生成的同名文件：合册拒绝（退出码 2），用户文件逐字节未变",
+          code == 2 and user_doc.read_bytes() == sha and "不覆盖" in out and "不是本引擎生成" in out,
+          f"exit={code} {out[:300]}")
+    code, out = tk("assemble", "--work", work, "--project", "云澜智慧园区", "--entity", "星灵创科")
+    check("E130r2 带简称换一个成品名照常生成，用户文件原样留着并点名",
+          code == 0 and user_doc.read_bytes() == sha and (book_root(work) / "投标文件-云澜智慧园区-星灵创科.docx").is_file()
+          and "不是本次引擎生成" in out, f"exit={code} {out[-400:]}")
+
+    # n. 真机布局：--work 指向名为 work 的目录 → 成品落在它的上一级（与 work/ 并排）
+    work, _ = make_work("e130真机布局/work", _E130_OUTLINE_1, ["甲节"], with_body=True)
+    code, out = tk("assemble", "--work", work)
+    check("E130n --work 指向 work/ 目录时成品落在它的上一级，work/ 里面没有",
+          code == 0 and (work.parent / "投标文件.docx").is_file() and not list(work.glob("投标文件*.docx"))
+          and not list((work / "body").glob("投标文件*.docx")),
+          f"exit={code} root={[p.name for p in work.parent.glob('*.docx')]}")
+    real_book = work.parent / "投标文件.docx"
+    code, out = ins("--work", work)
+    check("E130o 同一布局下 inspect --work 认得成品", code == 0 and "整本对账 1 本" in out, out[-300:])
+    code, out = tk("assemble", "--work", work)
+    check("E130o2 回显里的 [交付文件] 是 work/ 上一级的绝对路径", f"[交付文件] {real_book}" in out, out[-300:])
+
+
 if __name__ == "__main__":
     for name, fn in (("E01", e01), ("E02", e02), ("E03", e03), ("E04", e04), ("E05", e05), ("E06", e06),
                      ("E07", e07), ("E08", e08), ("E09", e09), ("E10", e10), ("E11", e11), ("E12", e12),
@@ -5314,7 +5545,7 @@ if __name__ == "__main__":
                      ("E113", e113), ("E114", e114), ("E115", e115), ("E116", e116),
                      ("E117", e117), ("E118", e118), ("E119", e119), ("E120", e120),
                      ("E121", e121), ("E124", e124), ("E125", e125), ("E126", e126),
-                     ("E127", e127), ("E128", e128), ("E129", e129)):
+                     ("E127", e127), ("E128", e128), ("E129", e129), ("E130", e130)):
         run(name, fn)
     print(f"\n{len(PASS)} 通过 / {len(FAIL)} 失败")
     for f_ in FAIL:

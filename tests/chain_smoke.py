@@ -4,7 +4,7 @@ r"""chain_smoke.py — 写作主链路电池（C 批）：按入口 SKILL.md 规
 测的是「交接面」——不是单条命令的行为（那是 engine_smoke 的事），而是「按文档规定的
 顺序把整条链跑下来，下游读得上游」：解析产物 → 来源确认 → 门闸顺序（目录未建禁合册、
 面板未首开禁写节）→ copy-from 行号交接 → 承诺对账 → 合册（指纹/明文排版要求）→
-目录页码实测 → 整本检查 → 脱敏 → 评审台服务起停 → 整本指纹对账。
+目录页码实测 → 整本检查 → 脱敏 → 评审台服务起停 → 整本指纹对账 → 附件后补收尾。
 
 模型产出的语义件（登记表/目录树/指引/承诺清单）由 chain_fixture 出合格基线
 （真机=模型写，电池=夹具顶上，同 evals 台架共用）；其余每步走真实命令行
@@ -15,14 +15,16 @@ C03 写节闸：面板未首开拒写              C04 首开进度面板（第�
 C05 闸后建节放行                        C06 格式件 copy-from 正路 + 单节自查
 C07 其余格式件节（合并格填空/方框）     C08 自建节（明文排版要求 + 报价表）
 C09 全局校验（承诺对账 + JSON 落盘）    C10 承诺值漏落被拦（红线 1 事后闸）
-C11 合册（指纹落盘）                    C12 整本读回（明文排版生效/内容齐/编号）
+C11 合册（成品落工作目录根目录＋指纹落盘）   C12 整本读回（明文排版生效/内容齐/编号）
 C13 目录页码实测（缺 LibreOffice 优雅跳过，本机有则断言实测页码）
 C14 明文排版对照（format-check 只读）   C15 整本检查零发现
 C16 脱敏交接（保存即无痕 + 清理副本）   C17 评审台刷新 + 服务起停（交付前必停）
 C18 整本被手工改 → 检查点名（指纹对账跨环节成立）
+C19 附件后补收尾（交付后补发证书：壳节贴图→删贴入位行→重新合册→检查不再点名）
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -75,6 +77,20 @@ def body(name, blocks) -> Path:
     p = WORK / f"{name}.json"
     p.write_text(json.dumps(blocks, ensure_ascii=False), encoding="utf-8")
     return p
+
+
+def media_count(docx_path: Path) -> int:
+    """节/整本里内嵌图片的张数（word/media/ 条目数）。"""
+    with zipfile.ZipFile(docx_path) as z:
+        return sum(1 for n in z.namelist() if n.startswith("word/media/"))
+
+
+def comment_count(docx_path: Path) -> int:
+    """comments 部件里的批注体条数（没有该部件=0）。"""
+    with zipfile.ZipFile(docx_path) as z:
+        if "word/comments.xml" not in z.namelist():
+            return 0
+        return z.read("word/comments.xml").decode("utf-8").count("<w:comment ")
 
 
 def get(url):
@@ -215,12 +231,23 @@ def main() -> int:
     code, out = cw("--work", work)
     check("C10b 恢复清单后校验回到通过", code == 0, f"exit={code} out={out[:300]}")
 
-    # ---- C11 合册（第七步）：整本 + 指纹落盘 ----
+    # ---- C11 合册（第七步）：成品落工作目录根目录 + 指纹落盘 ----
     code, out = tk("assemble", "--work", work, "--tender-format", s["reqfmt"])
-    book = next(iter((work / "body").glob("整本-*.docx")), None)
-    fp = next(iter((work / "body").glob("整本-*.docx.fingerprint.json")), None)
+    root = work.parent                       # 成品落工作目录根目录（work/ 的上一级，与 work/ 并排）
+    book = next(iter(root.glob("投标文件-*.docx")), None)
+    fp = next(iter(root.glob("投标文件-*.docx.fingerprint.json")), None)
     check("C11 合册产整本并落指纹", code == 0 and book is not None and fp is not None,
           f"exit={code} out={out[:300]}")
+    want = f"投标文件-{fx.PROJECT}-{fx.VENDOR}.docx"
+    check("C11b 成品落工作目录根目录、文件名「投标文件-<项目>-<公司>」（取登记表项目名称与承诺清单"
+          "投标主体），body/ 里不放整本",
+          book is not None and book.name == want and not list((work / "body").glob("整本-*.docx"))
+          and not list((work / "body").glob("投标文件*.docx")),
+          f"book={book.name if book else None} want={want}")
+    tail = out.strip().splitlines()[-2:]
+    check("C11c 回显末尾给 [交付文件] 绝对路径与「按可点击的文件链接发给用户」（tail 截不掉）",
+          book is not None and len(tail) == 2 and tail[0] == f"[交付文件] {book}"
+          and "可点击的文件链接" in tail[1], f"tail={tail}")
 
     # ---- C12 整本读回：明文排版生效、内容齐、章编号 ----
     if book is not None:
@@ -261,8 +288,10 @@ def main() -> int:
     # ---- C16 脱敏交接：引擎保存即无痕（core/app/custom/缩略图零残留），只剩 rsid 类
     #      低危——rsid 本来就归 tender-sanitize 管（分工见 AGENTS.md）；清理副本复扫零痕迹 ----
     code, out = _run(SP, "--check", book) if book is not None else (1, "无整本")
+    # 只看发现项：报告首行印文件名，成品名「投标文件-<项目>-<公司>」本身就带「公司」两个字
+    found = "\n".join(ln for ln in out.splitlines() if book is None or book.name not in ln)
     check("C16a 整本体检只剩 rsid 类低危（元数据已清零）",
-          code == 1 and "rsid" in out and "作者" not in out and "公司" not in out,
+          code == 1 and "rsid" in out and "作者" not in found and "公司" not in found,
           f"exit={code} out={out[:300]}")
     outdir = work / "导出"
     code, out = _run(SP, book, "-o", outdir) if book is not None else (1, "无整本")
@@ -303,6 +332,56 @@ def main() -> int:
         code, out = tk("inspect", "--work", work)
         check("C18 整本被手工改被检查点名（退出码 0 只读不拦）",
               code == 0 and "手工" in out, f"exit={code} out={out[:400]}")
+
+    # ---- C19 附件后补收尾：第一版已交付后用户补发证书图——壳节贴图 → 删贴入位行 →
+    #      缺口列对账 → 单节自查 → 重新合册 → 整本检查不再点名（section-writing「物理
+    #      附件」后补收尾清单的真跑；evals D04 万一红了靠它分清是模型没照做还是链路不通）----
+    sp = fx.seed_supplement(WORK / "w-supplement")
+    w2, attach, book2 = sp["work"], sp["attach"], sp["book"]
+    check("C19a 预置壳节：贴入位行在、待补批注 1 条、节内无图、整本已生成且无图",
+          "此处贴入" in tk("read", attach)[1] and comment_count(attach) == 1
+          and media_count(attach) == 0 and book2.is_file() and media_count(book2) == 0)
+    code, out = tk("image", attach, "--img", sp["png"])
+    code_r, view = tk("read", attach)
+    m = re.search(r"\[P(\d+)\][^\n]*此处贴入", view)
+    check("C19b 贴图后重新 read 能定位到贴入位行（图落在节末、行还在）",
+          code == 0 and code_r == 0 and media_count(attach) == 1 and bool(m), view[:300])
+    code, out = (tk("revise", attach, "--para", f"P{m.group(1)}", "--mode", "delete")
+                 if m else (1, "没定位到贴入位行"))
+    check("C19c 删贴入位行：行没了，挂在行上的批注随行清掉（不留孤儿体）",
+          code == 0 and "此处贴入" not in tk("read", attach)[1] and comment_count(attach) == 0,
+          f"exit={code} out={out[:300]}")
+    guide = w2 / "body" / "写作指引.md"
+    fx.patch_guide_note(w2, fx.ATTACH_SECTION,
+                        f"物理附件：【资料】{fx.CERT_NAME}（用户提供的图片 iso9001.png），已贴图")
+    good = guide.read_text(encoding="utf-8")
+    # 阴性对照（D04 首跑回放坐实的偏差）：把证书信息写进素材列——缺口列看着干净，
+    # 单节自查也过，但指引格式契约不过（素材列只认带行号区间的 docx 素材）
+    lines = good.splitlines()
+    i = next(k for k, ln in enumerate(lines) if ln.startswith(f"| {fx.ATTACH_SECTION} |"))
+    cells = lines[i].split("|")
+    cells[4] = f" iso9001.png（{fx.CERT_NAME}原件图片，已贴入） "
+    lines[i] = "|".join(cells)
+    guide.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    code, out = cw("--work", w2, "--guide")
+    check("C19d 阴性对照：证书信息写进素材列，指引校验拦下「素材列记法非法」",
+          code == 1 and "素材列记法非法" in out, f"exit={code} out={out[:300]}")
+    guide.write_text(good, encoding="utf-8")
+    code, out = cw("--work", w2, "--guide")
+    code_s, out_s = cw("--work", w2, "--section", attach)
+    check("C19e 缺口列改成已贴图、素材列保持「—」：指引校验与单节自查都通过",
+          code == 0 and "[校验通过]" in out and code_s == 0 and "[校验通过]" in out_s,
+          f"guide exit={code} {out[:200]} | section exit={code_s} {out_s[:200]}")
+    t = time.time()
+    os.utime(book2, (t - 10, t - 10))  # 整本拨早 10 秒：坐实「节文件在整本之后改过」
+    code, out = tk("inspect", "--work", w2)
+    check("C19f 没重新合册：整本检查点名「整本比节文件旧」与「贴入位还在」",
+          code == 0 and "整本比节文件旧" in out and "贴入位还在" in out, f"exit={code} out={out[:400]}")
+    code, out = tk("assemble", "--work", w2)
+    code_i, out_i = tk("inspect", "--work", w2)
+    check("C19g 重新合册后整本带上证书图、检查不再点名",
+          code == 0 and media_count(book2) == 1 and "整本比节文件旧" not in out_i
+          and "贴入位还在" not in out_i, f"exit={code} {out[-200:]} | {out_i[:300]}")
 
     print(f"\n=== chain_smoke：PASS {len(PASS)} / FAIL {len(FAIL)}（工作区 {WORK}）===")
     for f in FAIL:

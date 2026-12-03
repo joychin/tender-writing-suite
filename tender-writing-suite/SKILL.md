@@ -96,7 +96,7 @@ tender-review（评审台）、tender-docx（合册交付）、tender-sanitize�
 
 **脚本不在工作目录**：命令示例里的相对路径以安装根为基准，执行前解析成绝对路径
 （宿主技能目录变量如 `CODEBUDDY_SKILL_DIR` / `CLAUDE_PLUGIN_ROOT` 可直接定位本
-技能，单包形态安装根即本技能目录）；工作目录只放 `work/` 产物。脚本自身按
+技能，单包形态安装根即本技能目录）；工作目录放 `work/` 产物与成品 Word 文档。脚本自身按
 「平级 → `stages/`」双路径解析兄弟环节，两种形态都无需改配置。
 
 ## 门行为速记
@@ -110,13 +110,16 @@ URL 按 Markdown 链接发出，交付即停轮；答复不明确时按红线 7 
 所有产物落在当前工作目录（用户文件路径以消息为准）：
 
 ```
+投标文件-<项目>-<公司>.docx      成品整本 Word，与 work/ 并排（工作目录根目录，一眼看得到）；
+                                多册为 投标文件-<册名>-<项目>-<公司>.docx；名字由合册按登记表
+                                项目名称与承诺清单投标主体自动取；交付时按可点击的文件链接给出
 work/
   parse/<文件名>/           md/outline.json/meta.json（docx 另有 elements.json）
   parse/sources.json        来源确认单
   analysis/                 六张登记表+clarifications（表名见 analysis-lite）
   outline/tender-response-docs.md   目录树：目录/来源标注/目录说明
   素材/                     云端素材落地
-  body/                     写作指引/关键事实与承诺.md、<节>.docx（多册加 <册名>/ 层）、整本-<册名>.docx
+  body/                     写作指引/关键事实与承诺.md、<节>.docx（多册加 <册名>/ 层）
   review/                   评审台/报告/进度页、服务记录与备份
   decisions.json            确认台账（对用户说「你的确认记录」）
 ```

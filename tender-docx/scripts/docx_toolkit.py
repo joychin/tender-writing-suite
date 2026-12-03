@@ -9,7 +9,8 @@
     image      插入图片（全宽居中）
     render-page PDF 页转 PNG（扫描件贴图用）
     copy-from  把已解析 docx 的行号区间元素级拷进节文件（素材/格式件保真）
-    assemble   按目录树合并节文件为整本（章节编号/目录页/小标题降级/批注迁移）
+    assemble   按目录树合并节文件为整本（章节编号/目录页/小标题降级/批注迁移），成品落
+               工作目录根目录：投标文件-<项目>-<公司>.docx（多册在项目名前多一段册名）
     toc-pages  给合册文件的静态目录条目写入实测页码（需 LibreOffice）
     inspect    文档检查（只读）：金额验算、表格版式、图片、编号与占位、修订痕迹等，
                出文字结论 + 一张表；不改被检查的文件、不拦流程（也可 --work 查整套的整本）
@@ -65,6 +66,18 @@ COMMENTS_CT = "application/vnd.openxmlformats-officedocument.wordprocessingml.co
 RESERVED_NAMES = {"写作指引.md", "关键事实与承诺.md"}
 SELF_NUMBERED = re.compile(r"^\s*(?:[（(]?[一二三四五六七八九十百\d]+\s*[、.．）)]|[①-⑳])")
 ILLEGAL = re.compile(r'[/\\:*?"<>|\n\r]')
+# 成品整本（assemble 的产物）的文件名前缀与落盘位置——用户 2026-12-03 定：放工作目录根目录、名字一眼
+# 认得出（「投标文件-<项目>-<公司>」），不叫整本-xxx、不新增汉字目录。改前落在 work/body/ 里与几十个
+# 节文件混放（真机 52 个 docx 里排第 36，指路的只有收尾汇报里的一行路径）。
+BOOK_PREFIX = "投标文件-"
+LEGACY_BOOK_PREFIX = "整本-"     # 改前的名字与位置（work/body/）：旧工作区的成品照旧认、重新生成时迁走
+_FN_PART_MAX = 40                # 文件名里项目名/主体名各封顶的字数（整名不过百字，给 Windows 路径长度留足余量）
+_FN_HINT_LEN = 30                # 成品名超过这个字数就在回显里提示可以给简称（经验值，不是标定值）
+# 承诺清单主体行的叫法——真机上不固定：模板写「投标人名称」，模型常写「投标主体」，真机还见过「投标人全称」；
+# 比对时去掉括号里的注释（「投标人（全称）」＝「投标人」），「投标人资格要求」这类要求行不在名单里不会误中
+_ENTITY_KEYS = ("投标主体", "投标人名称", "投标人全称", "投标人", "投标单位名称", "投标单位", "供应商名称", "供应商")
+# 登记表/承诺清单里的占位值：主体还没定时那行写「待补」「待定」「—」，不能把它写进成品文件名
+_ROW_PLACEHOLDER = re.compile(r"^[—\-–/\\？?\s]*$|^【?\s*待(补|定|确认|澄清|核验|填)|^待(补|定|确认|澄清|核验|填)")
 
 
 def die(msg: str, code: int = 1):
@@ -102,14 +115,16 @@ _DOC_SUFFIXES = {".docx", ".docm", ".doc", ".dotx", ".dotm", ".pdf", ".xlsx", ".
 
 
 def _work_docx(work) -> list[Path]:
-    """工作区 body/ 下的全部 Word 文件（整本与各册节文件），跳过 Word/WPS 的占用锁文件。
-    落盘防呆拿它当「本次会读到的文件」——比 inspect 自己枚举的宽，宁可多挡。"""
+    """本次会读到的 Word 文件，落盘防呆拿它当输入清单——比 inspect 自己枚举的宽，宁可多挡：
+    工作目录根目录下的全部 Word（成品整本，以及用户放在那里的招标文件等）＋ body/ 下的全部
+    Word 文件（各册节文件；旧位置的整本也在内），跳过 Word/WPS 的占用锁文件。"""
+    # 只认文件：工作区里有按源文件名命名的目录，名字本身就以 .docx 结尾
+    skip = ("~$", ".~")
+    top = [p for p in sorted(_root_of(work).glob("*.docx")) if p.is_file() and not p.name.startswith(skip)]
     body = Path(work) / "body"
     if not body.is_dir():
-        return []
-    # 只认文件：工作区里有按源文件名命名的目录，名字本身就以 .docx 结尾
-    return [p for p in sorted(body.rglob("*.docx"))
-            if p.is_file() and not p.name.startswith(("~$", ".~"))]
+        return top
+    return top + [p for p in sorted(body.rglob("*.docx")) if p.is_file() and not p.name.startswith(skip)]
 
 
 def guard_dump_path(out, inputs=(), suffix: str = ".json", flag: str = "--json", hint: str = "") -> None:
@@ -324,6 +339,147 @@ def sanitize_name(title: str) -> str:
     name = ILLEGAL.sub(" ", title)
     name = re.sub(r"\s+", " ", name).strip().lstrip(".")
     return name[:60].strip()
+
+
+def _fn_part(s, limit: int = _FN_PART_MAX) -> str:
+    """成品文件名里的一段（项目名/主体名/册名）：路径非法字符与控制字符换成空格后压掉，去首尾的
+    空白、点与连字符（Windows 文件名不能以点或空格收尾），超长截断。"""
+    s = re.sub(r"[\x00-\x1f\x7f]", " ", ILLEGAL.sub(" ", str(s or "")))
+    s = re.sub(r"\s+", " ", s).strip(" .-")
+    return s[:limit].strip(" .-")
+
+
+def _root_of(work) -> Path:
+    """成品整本的落盘目录＝工作目录根目录（work/ 的上一级，与 work/ 并排——用户一眼看得到的地方）。
+    --work 指的目录本身不叫 work（电池与试验里直接拿临时目录当工作区）时它自己就是根目录：
+    成品落在它下面，不往更上一层写。"""
+    w = Path(work)
+    return w.parent if w.name.lower() == "work" else w
+
+
+def _md_row(path, keys) -> str:
+    """登记表/承诺清单里「| 键 | 值 | … |」行的值。Markdown 表格与全角「｜」分隔两种写法都认
+    （承诺清单模板是表格、旧模板是全角竖线）；键按去掉括号注释后的写法精确比对——「项目名称」
+    也是别的表的列头，不拿包含关系去猜；值是占位（待补／—／？）的行不算读到。读不出（文件不在、
+    没有这一行）返回空串。"""
+    def norm(k):
+        return re.sub(r"[（(][^（）()]*[）)]|\s+", "", str(k or ""))
+
+    want = {norm(k) for k in ((keys,) if isinstance(keys, str) else keys)}
+    try:
+        for ln in Path(path).read_text(encoding="utf-8-sig").splitlines():
+            if "|" not in ln and "｜" not in ln:
+                continue
+            cells = [c.strip() for c in re.split(r"[|｜]", ln)]
+            for i, c in enumerate(cells[:-1]):
+                if norm(c) in want and cells[i + 1] and not _ROW_PLACEHOLDER.match(cells[i + 1]):
+                    return cells[i + 1]
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _outline_volumes(work) -> list[str]:
+    """目录树里的册名（按出现顺序）；目录树读不出按没有处理。"""
+    try:
+        return [v["name"] for v in parse_outline((Path(work) / "outline" / "tender-response-docs.md")
+                                                 .read_text(encoding="utf-8"))]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _book_volume(book, work) -> str:
+    """成品属于哪一册：改前位置的名字里带着册名；新名字多册时册名紧跟在固定前缀后面；目录树只有
+    一册时不用认。认不出返回空串（多册工作区且文件名里的册名与目录树对不上）。"""
+    stem = Path(book).stem
+    if stem.startswith(LEGACY_BOOK_PREFIX):
+        return stem[len(LEGACY_BOOK_PREFIX):]
+    vols = _outline_volumes(work)
+    if len(vols) == 1:
+        return vols[0]
+    for v in vols:
+        head = BOOK_PREFIX + _fn_part(v, 30)
+        if stem == head or stem.startswith(head + "-"):
+            return v
+    return ""
+
+
+def find_books(work) -> list[Path]:
+    """工作区的成品整本（只读枚举）：新位置＝工作目录根目录下「投标文件-」开头的 docx；旧位置＝
+    body/整本-*.docx（改前的工作区，没重新生成就还在那里）。Word/WPS 的占用锁文件以 ~$/.~ 开头，
+    两种前缀都匹配不上。"""
+    out = sorted(_root_of(work).glob(BOOK_PREFIX + "*.docx"))
+    bare = _root_of(work) / (BOOK_PREFIX.rstrip("-") + ".docx")   # 单册缺省名（册名本身就是「投标文件」）
+    if bare.is_file():
+        out.append(bare)
+    body = Path(work) / "body"
+    if body.is_dir():
+        out += sorted(body.glob(LEGACY_BOOK_PREFIX + "*.docx"))
+    return [p for p in out if p.is_file()]
+
+
+def _book_name(volume: str, project: str, entity: str, multi: bool) -> str:
+    """成品文件名：单册「投标文件-<项目>-<公司>」；多册在固定前缀后先给册名「投标文件-<册名>-<项目>-
+    <公司>」（一眼分得出哪本是哪册，_book_volume 也靠这一段认册）。项目与主体都没读到时退成
+    「投标文件-<册名>」（册名本身就是「投标文件」时不重复）。"""
+    parts = [BOOK_PREFIX.rstrip("-")]
+    vol = _fn_part(volume, 30)
+    if multi and vol:
+        parts.append(vol)
+    parts += [p for p in (project, entity) if p]
+    if len(parts) == 1 and vol and vol != parts[0]:
+        parts.append(vol)
+    return "-".join(parts) + ".docx"
+
+
+def _book_naming(work, project, entity) -> tuple[str, str, list[str]]:
+    """成品文件名里的项目名与投标主体：模型明给（--project/--entity，简称）优先；没给就从工作区读——
+    项目名取分析登记表 structure.md 的「项目名称」行（没有再取承诺清单同名行），主体取承诺清单的
+    主体行。两个都是用户确认过的事实，不靠模型每次手抄，重新生成名字也就不会漂。返回 (项目名,
+    主体名, 回显提示)。"""
+    notes: list[str] = []
+    if not project:
+        project = (_md_row(Path(work) / "analysis" / "structure.md", "项目名称")
+                   or _md_row(Path(work) / "body" / "关键事实与承诺.md", "项目名称"))
+    if not entity:
+        entity = _md_row(Path(work) / "body" / "关键事实与承诺.md", _ENTITY_KEYS)
+    out = []
+    for label, raw in (("项目名", project), ("主体名", entity)):
+        part = _fn_part(raw)
+        if raw and len(raw.strip()) > _FN_PART_MAX:
+            notes.append(f"{label}超过 {_FN_PART_MAX} 字，成品名里截到 {_FN_PART_MAX} 字"
+                         + ("（要更短的简称带 --project）" if label == "项目名" else ""))
+        elif raw and part != raw.strip():
+            notes.append(f"{label}含文件名不能用的字符，成品名里写作「{part}」")
+        out.append(part)
+    missing = [n for n, v in (("项目名称（分析登记表 structure.md 的「项目名称」行）", out[0]),
+                              ("投标主体（承诺清单的主体行）", out[1])) if not v]
+    if missing:
+        notes.append("没读到" + "与".join(missing) + "，成品用了缺省名；补齐后重新生成，或本次带 --project/--entity")
+    return out[0], out[1], notes
+
+
+def _drop_stale_books(work, keep: Path, volume: str) -> tuple[list[str], list[str]]:
+    """同一册换过名字（或还在改前的 body/ 位置）的旧成品：没被手工改过的删掉——工作目录根目录是
+    用户一眼看的地方，不许攒着一堆旧名成品分不清哪本最新。被手工改过的、没有指纹记录（不是本
+    引擎生成的）一律留着并点名：宁多一本，不丢用户手改。返回 (删掉的, 留下的提醒)。"""
+    gone, kept = [], []
+    for old in find_books(work):
+        if os.path.abspath(old) == os.path.abspath(keep) or _book_volume(old, work) != volume:
+            continue
+        rec = _fp_read(old)
+        if rec.get("sha256") and rec["sha256"] == _sha256(old):
+            where = "改前 body/ 位置的" if old.parent.name == "body" else ""
+            try:
+                old.unlink()
+                Path(str(old) + FP_SUFFIX).unlink(missing_ok=True)
+                gone.append(f"同一册{where}旧成品 {old} 已清掉（换成了 {Path(keep).name}）")
+            except Exception:  # noqa: BLE001
+                kept.append(f"同一册的旧成品 {old} 没能清掉，请手动删除，别交错版本")
+        else:
+            why = "被手工改过" if rec.get("sha256") else "不是本次引擎生成的"
+            kept.append(f"同一册还有另一份成品 {old}（{why}），没动——确认用哪一本，另一本请手动处理")
+    return gone, kept
 
 
 def _cn(n: int) -> str:
@@ -4034,6 +4190,12 @@ def cmd_assemble(args) -> None:
         sys.exit(2)
     multi = len(volumes) > 1
     warnings: list[str] = []
+    # 成品落工作目录根目录（_root_of），文件名「投标文件-<项目>-<公司>」：项目与主体模型明给优先，
+    # 没给就从分析登记表与承诺清单读——都是用户确认过的事实，重新生成名字不会漂
+    root = _root_of(work)
+    project, entity, naming_notes = _book_naming(work, getattr(args, "project", None),
+                                                 getattr(args, "entity", None))
+    delivered: list[Path] = []
     # 编号方案与目录层级：用户（或招标文件的要求）明说了按明说的；没说就跟登记的公司版式；都没有用内置
     numbering = args.numbering or _lay("numbering", "scheme", default=None) or "chapter"
     toc_depth = args.toc_depth or _lay("toc", "depth", default=None) or 3
@@ -4048,8 +4210,19 @@ def cmd_assemble(args) -> None:
 
     for vol in volumes:
         used_files: set[Path] = set()  # 每册重置——防上一册节文件混进本册批注迁移/孤儿判定
-        out_name = f"整本-{sanitize_name(vol['name'])}.docx"
-        edited = _book_edited_note(body_dir / out_name)
+        out_name = _book_name(vol["name"], project, entity, multi)
+        if len(out_name) - 5 > _FN_HINT_LEN and not any("偏长" in n for n in naming_notes):
+            # 登记表里是项目全称（真机 25 字），拼上公司名成品名 50 字——提一句，简称归模型判断
+            naming_notes.append(f"成品名 {len(out_name) - 5} 字偏长（项目全称所致）；要更醒目，带 --project/--entity "
+                                "给简称后重新生成，旧成品会自动清掉")
+        out_path = root / out_name
+        if out_path.exists() and not _fp_read(out_path):
+            # 成品落在用户看得到的根目录，用户自己的旧标书常叫「投标文件-xxx」「投标文件」——
+            # 没有本引擎指纹记录的文件一律不覆盖（本引擎生成的成品都带指纹记录）
+            die(f"{os.path.abspath(out_path)} 已存在，且不是本引擎生成的成品——不覆盖不是本引擎生成的文件。"
+                "是自己的参考文件就改名或挪走；要换一个成品名，带 --project/--entity 重新生成。"
+                "若确认它是本引擎上一次生成的成品（指纹文件被清掉了），删掉它再重新生成即可。", 2)
+        edited = _book_edited_note(out_path)
         if edited:
             print(f"  ⚠️ {edited}")
         master, user_tpl = base_document(args.template)
@@ -4216,10 +4389,12 @@ def cmd_assemble(args) -> None:
         if not _front_section_no_pagenum(master, toc_end, toc_marker):
             _fix_first_page(master)  # 无目录锚点的退化路径：退回 titlePg 方案
         _shrink_trailing_blank(master)
-        out_path = body_dir / out_name
-        _save_doc(master, out_path, "assemble")
-        print(f"[已合册] {out_path}（合并 {merged} 节，编号 {numbering}，"
+        _save_doc(master, out_path, "assemble", volume=vol["name"])
+        print(f"[已合册] {os.path.abspath(out_path)}（合并 {merged} 节，编号 {numbering}，"
               f"批注 {n_comments} 条待处理）")
+        delivered.append(out_path)
+        gone, kept = _drop_stale_books(work, out_path, vol["name"])
+        warnings += kept
         if font_notes:
             print("  [字体固化] " + "；".join(font_notes))
         if fig_notes:
@@ -4228,8 +4403,17 @@ def cmd_assemble(args) -> None:
               "不进对话、不作提问——reply-style 硬规则 9）。")
         for w in warnings:
             print(f"  ⚠️ {w}")
+        for g in gone:
+            print(f"  [旧成品] {g}")
         warnings = []
         toc_entries = []
+    # 交付文件行放最后：模型的输出常被 tail 截掉开头，成品路径必须在它每次都会读到的位置
+    for n in naming_notes:
+        print(f"  [命名] {n}")
+    for p in delivered:
+        print(f"[交付文件] {os.path.abspath(p)}")
+    print("  收尾汇报：把成品路径按可点击的文件链接发给用户——成品在工作目录根目录、与 work/ 并排，"
+          "不让用户去 work/ 里翻。")
 
 
 def _repoint_body_refs(master: Document, hdr_pn: str | None, ftr_pn: str | None) -> None:
@@ -5111,7 +5295,7 @@ def _para_no(v: str) -> int:
 # 都要点名——两张真实报价表回放时，一个写错的量词正则曾让整行验算静默跳过且不报。
 # 坐标口径与 read 视图一致：P# 只数正文层段落；T#R#C# 的 C 是网格列（合并格取起始列）。
 
-FP_SUFFIX = ".fingerprint.json"   # 整本指纹记录：<整本名>.docx.fingerprint.json
+FP_SUFFIX = ".fingerprint.json"   # 整本指纹记录：<成品名>.docx.fingerprint.json（跟着成品落盘）
 _AMT_TOL = Decimal("0.01")
 _AMT_MULT = {"万": 10 ** 4, "千": 10 ** 3, "百": 10 ** 2, "亿": 10 ** 8}
 _CN_DIGIT = {"零": 0, "〇": 0, "壹": 1, "贰": 2, "叁": 3, "肆": 4, "伍": 5, "陆": 6, "柒": 7, "捌": 8, "玖": 9,
@@ -5156,25 +5340,47 @@ def _sha256(path) -> str:
     return h.hexdigest()
 
 
-def write_fingerprint(path, by: str = "") -> None:
+def _fp_read(book) -> dict:
+    """整本的指纹记录；没有、读坏、不是对象都按没有处理。"""
+    try:
+        rec = json.loads(Path(str(book) + FP_SUFFIX).read_text(encoding="utf-8"))
+        return rec if isinstance(rec, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def write_fingerprint(path, by: str = "", **extra) -> None:
     """引擎写完一份整本后记下指纹（sha256）。下次检查时与现文件比：不一致 = 整本在引擎
     之外被改过（用户在 Word 里手工调了版式——之江实验室项目手工修好的表，从工作区重新
-    生成会冲回）。记不上也不许影响主流程。"""
+    生成会冲回）。extra 是随记录一起存的字段（册名）；之后 toc-pages 等改写整本的命令只刷新
+    哈希，已有的字段原样保留。记不上也不许影响主流程。"""
     try:
-        Path(str(path) + FP_SUFFIX).write_text(
-            json.dumps({"sha256": _sha256(path), "at": time.strftime("%Y-%m-%d %H:%M"), "by": by},
-                       ensure_ascii=False), encoding="utf-8")
+        rec = dict(_fp_read(path), sha256=_sha256(path), at=time.strftime("%Y-%m-%d %H:%M"), by=by)
+        rec.update(extra)
+        Path(str(path) + FP_SUFFIX).write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
     except Exception:  # noqa: BLE001
         pass
 
 
-def _save_doc(doc, path, by: str = "") -> None:
+def _is_book(path) -> bool:
+    """这份 docx 是不是成品整本（落盘后要记指纹）：按文件名认——新名「投标文件-」开头或不带后缀的
+    「投标文件.docx」（单册缺省名；只认 body/ 之外的，节文件叫这个开头的不算），改前的「整本-」
+    在哪都算。"""
+    name = Path(path).name
+    if name.startswith(LEGACY_BOOK_PREFIX):
+        return True
+    if name.startswith(BOOK_PREFIX) or name == BOOK_PREFIX.rstrip("-") + ".docx":
+        return Path(path).parent.name != "body"
+    return False
+
+
+def _save_doc(doc, path, by: str = "", **extra) -> None:
     """引擎的统一落盘口：落盘前清零元数据（保存即无痕，写整本与写节都要走这里）；
-    写的是整本（整本-*.docx）就顺手刷新指纹。"""
+    写的是成品整本（_is_book）就顺手刷新指纹。"""
     _scrub_metadata(doc)
     doc.save(str(path))
-    if Path(path).name.startswith("整本-"):
-        write_fingerprint(path, by)
+    if _is_book(path):
+        write_fingerprint(path, by, **extra)
 
 
 def _book_edited_note(book) -> str:
@@ -6173,8 +6379,7 @@ def inspect_work(work, scope=None) -> list[dict]:
     work = Path(work)
     scope = {} if scope is None else scope
     body = work / "body"
-    books = sorted(p for p in body.glob("整本-*.docx") if not p.name.startswith(("~$", ".~"))) \
-        if body.is_dir() else []
+    books = find_books(work)
     if not books:
         scope["no_book"] = True
         return []
@@ -6182,12 +6387,23 @@ def inspect_work(work, scope=None) -> list[dict]:
     findings, totals = [], []
     for book in books:
         if not Path(str(book) + FP_SUFFIX).is_file():
-            # 「未发现」只对已检查范围成立：没有指纹记录（别的版本生成的整本）就明说这一项查不了
+            # 「未发现」只对已检查范围成立：没有指纹记录就明说这一项查不了。成品落在工作目录根目录，
+            # 没有指纹记录的「投标文件-*」也可能是用户自己放在那里的文件——两种可能都点出来
+            own = "" if book.parent.name == "body" else "，也可能是你放在工作目录根目录的自己的文件（是的话请改名或挪走，免得被当成成品）"
             scope.setdefault("skipped", []).append(
-                ("整本指纹对账", f"{book.name} 没有指纹记录（不是当前版本的引擎生成的），「整本被手工改过」这一项查不了"))
-        vol = book.stem[len("整本-"):]
-        sec_dir = body / vol if (body / vol).is_dir() else body
-        secs = sorted(p for p in sec_dir.glob("*.docx") if not p.name.startswith(("整本-", "~$", ".~")))
+                ("整本指纹对账", f"{book.name} 没有指纹记录（不是当前版本的引擎生成的{own}），"
+                                  "「整本被手工改过」这一项查不了"))
+        vol = _book_volume(book, work)
+        if vol:
+            sec_dir = body / vol if (body / vol).is_dir() else body
+            secs = sorted(p for p in sec_dir.glob("*.docx")
+                          if not p.name.startswith((LEGACY_BOOK_PREFIX, "~$", ".~")))
+        else:
+            secs = []
+            # 认不出册就没法挑节文件来对：说清楚是哪两项没对，不静默跳过
+            scope.setdefault("skipped", []).append(
+                ("整本对账", f"{book.name} 认不出属于哪一册（多册工作区、文件名里的册名与目录树对不上），"
+                              "「整本比节文件旧」与「批注数对账」两项没查"))
         fs = inspect_docx(book, totals=totals, scope=scope)
         fs += _book_recon(book, secs)
         findings += fs
@@ -9697,7 +9913,7 @@ def main() -> None:
     sp.set_defaults(func=cmd_figure_style)
 
     sp = sub.add_parser("toc-pages", help="给合册文件的静态目录条目写入实测页码（需 LibreOffice）")
-    sp.add_argument("docx", help="合册产物 docx（整本-<册名>.docx）")
+    sp.add_argument("docx", help="整本 Word 文档——工作目录根目录下的成品（投标文件-<项目>-<公司>.docx）")
     sp.add_argument("--pdf", default=None, help="顺带导出预览 PDF 到该路径（可选）")
     sp.add_argument("--map", default=None,
                     help="导出「标题→页码」JSON 映射（评分索引表等页码回填用）")
@@ -9707,8 +9923,13 @@ def main() -> None:
                     help="LibreOffice 可执行文件路径（缺省自动探测；找不到则优雅跳过）")
     sp.set_defaults(func=cmd_toc_pages)
 
-    sp = sub.add_parser("assemble", help="按目录树合册")
+    sp = sub.add_parser("assemble", help="按目录树合册，成品落工作目录根目录（投标文件-<项目>-<公司>.docx）")
     sp.add_argument("--work", default="work")
+    sp.add_argument("--project", default=None,
+                    help="成品文件名里的项目名（缺省取分析登记表 structure.md 的「项目名称」行；"
+                         "全称太长时在这里给简称）")
+    sp.add_argument("--entity", default=None,
+                    help="成品文件名里的投标主体（缺省取承诺清单的主体行；要简称在这里给）")
     sp.add_argument("--numbering", choices=["chapter", "decimal", "gov", "none"], default=None,
                     help="章节编号形态：chapter=第X章/1.1；decimal=1/1.1；gov=一、/（一）/1.；none=不编。"
                          "不给就跟登记的公司版式，没登记用 chapter（招标文件对编号有要求时明给）")

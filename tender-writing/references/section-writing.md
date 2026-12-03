@@ -18,6 +18,8 @@ python3 tender-docx/scripts/docx_toolkit.py read     "<节.docx>"
 python3 tender-docx/scripts/docx_toolkit.py revise   "<节.docx>" --para P3 --mode replace --find 旧 --text 新
 python3 tender-docx/scripts/docx_toolkit.py revise   "<节.docx>" --cell T1R2C3 --text "填入值"   # 表格格子填空；插行配 --mode insert_after
 python3 tender-docx/scripts/docx_toolkit.py comment  "<节.docx>" --para P5 --text "待办：…"   # 表格格子用 --cell T1R2C3
+python3 tender-docx/scripts/docx_toolkit.py comment-list "<节.docx>"   # 列批注（批注号 + 定位 + 全文），销号前核对
+python3 tender-docx/scripts/docx_toolkit.py comment-remove "<节.docx>" --id 2   # 批注销号（--para P# / --cell / --all / --orphan）
 python3 tender-docx/scripts/docx_toolkit.py image    "<节.docx>" --img <图片文件> [--after-para P2] [--size full|half|small] [--caption "××说明"]
 python3 tender-docx/scripts/docx_toolkit.py image-scan   --docx "<节.docx>"   # 贴图后核方向：缩略图网格人眼扫一遍，错向记序号
 python3 tender-docx/scripts/docx_toolkit.py image-rotate --docx "<节.docx>" --index 2 --deg 90   # 按序号旋转（extent 自动按新比例重算）
@@ -141,6 +143,19 @@ python3 tender-docx/scripts/docx_toolkit.py figure-style --out work/图样式.cs
   贴上去即覆盖，不存在忘删占位文字的问题），再批注点名缺什么材料、需要谁提供；
   收尾汇报仍逐条点名。**废标级资格件（营业执照这类缺了直接否决的）绝不许只
   登记不建节。**
+- **用户事后补发材料 → 贴进已有的附件位，走完后补收尾**（第一版交付后用户发来
+  证书图、扫描件、截图就是这种情形；交付后的入口在 tender-docx 链尾）：
+  ① **认位**——指引缺口列的【缺：…】与节内批注就是待补清单，对不上任何附件位的
+  先问用户再动；② **贴图**——`image` 贴进该节（PDF 扫描件先 `render-page`；不带
+  `--after-para` 时图落在节末、贴入位行之后）→ 重新 `read` 取段号 →
+  `revise --mode delete` 删掉「（此处贴入：…）」那行（挂在该行上的批注随行一并
+  清掉）；③ **销号与对账**——挂在别处的「缺材料」批注用 `comment-list` 核对、
+  `comment-remove` 销号；指引行：缺口/备注列该项改成【资料】并写明已贴图，**素材列
+  保持「—」**（那一列只认带行号区间的 docx 素材，证书图不是）——备注里别留「【缺」
+  或「批注」字样（留着的话单节自查会要求节内仍有批注）；④ **收尾**——改过指引，
+  `check_writing.py --guide` 复核格式契约，再 `--section` 自查 → 重新合册 →
+  `inspect --work`：「整本比节文件旧」「贴入位还在」都靠这一步点名，重新合册后整本
+  才带上新贴的图。
 
 ## 封面
 

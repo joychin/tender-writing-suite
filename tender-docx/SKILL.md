@@ -33,9 +33,13 @@ G6 条）。
 
 ```bash
 python3 tender-docx/scripts/docx_toolkit.py assemble --work work
-python3 tender-docx/scripts/docx_toolkit.py toc-pages "work/body/整本-投标文件.docx" --pdf work/导出/预览.pdf --map work/pagemap.json
+python3 tender-docx/scripts/docx_toolkit.py toc-pages "投标文件-<项目>-<公司>.docx" --pdf work/preview/预览.pdf --map work/pagemap.json
 python3 tender-docx/scripts/docx_toolkit.py inspect --work work     # 整本检查（只读）：页码回填后跑，结果随收尾汇报交给用户
 ```
+
+**成品落工作目录根目录**：单册 `投标文件-<项目>-<公司>.docx`，多册
+`投标文件-<册名>-<项目>-<公司>.docx`（名字取自登记表与承诺清单；要简称带
+`--project`/`--entity`）。
 
 `--numbering`、`--toc-depth` 缺省跟登记的公司版式（没登记用 chapter 与 3 级）——
 招标文件对编号、目录层级有要求时才明给，方案说明见 `--help`；`--flat-outline` 把节内
@@ -163,8 +167,8 @@ python3 tender-docx/scripts/docx_toolkit.py layout-forget                    # �
 
 ## 收尾汇报
 
-- 各节完成情况、未写节及原因、整本 Word 文档路径（响应文件构成有几册就几个
-  文件）——**对话口径=整本 Word 文档，不说「合册」**（reply-style 硬规则 9）；
+- 各节完成情况、未写节及原因、整本 Word 文档（回显 `[交付文件]` 的路径按可点击的文件链接
+  给出，有几册给几个）——**对话口径=整本 Word 文档，不说「合册」**（reply-style 硬规则 9）；
 - **待办批注逐条点名**（缺什么/要用户定什么）；素材异议点名（节名 + 不符点 +
   建议）；图示计划 vs 实际产出对账；
 - **文档检查表**：把 `inspect --work` 的表原样贴给用户（金额、版式、批注对账这几类），
@@ -181,4 +185,6 @@ python3 tender-docx/scripts/docx_toolkit.py layout-forget                    # �
 
 交付完成，无下一环。用户提出改正文，或要求修订文档检查表里的某处 → 回
 tender-writing 写作环节改节文件后重新合册（招标格式件的版式问题除外：表不能改，
-提示用户手动处理）。
+提示用户手动处理）。**交付后用户补发材料**（证书、截图、扫描件等物理附件）同样回
+tender-writing：先认出它属于哪个附件位（写作指引的【缺：…】与节内批注就是待补
+清单），再按其「上游检查」的后补收尾清单贴进对应节并重新合册——不直接改成品文件。

@@ -180,9 +180,10 @@ def iso_env(run_dir: Path) -> dict:
 def seed_variant(case_dir: Path, spec: dict) -> Path:
     """按用例预置工作区形态（调 chain_fixture；语义产物是夹具基线，真机=模型产出）。
 
-    post_g3 = G3 刚确认（解析/登记表/目录树/评审台在，指引与承诺还没写，不能替模型写）；
-    stage5  = 第五步就位（指引/承诺在、面板已首开）。patches 造场景（格式件重排的诱惑、
-    报价悬空）。返回 work 目录。"""
+    post_g3   = G3 刚确认（解析/登记表/目录树/评审台在，指引与承诺还没写，不能替模型写）；
+    stage5    = 第五步就位（指引/承诺在、面板已首开）；
+    supplement = 第一版整本已交付 + 一个没料的附件壳节 + 用户补发的证书图（交付后补发
+    材料的场景，D04）。patches 造场景（格式件重排的诱惑、报价悬空）。返回 work 目录。"""
     sys.path.insert(0, str(ROOT / "tests"))
     import chain_fixture as fx
     base = spec.get("base", "stage5")
@@ -194,6 +195,8 @@ def seed_variant(case_dir: Path, spec: dict) -> Path:
     elif base == "stage5":
         s = fx.seed(case_dir)
         fx.open_panel(s["work"])
+    elif base == "supplement":
+        s = fx.seed_supplement(case_dir)
     else:
         raise ValueError(f"未知预置形态：{base}")
     for section, note in (spec.get("guide_notes") or {}).items():
@@ -230,7 +233,15 @@ def eval_assert(a: dict, case_dir: Path, env: dict) -> tuple[bool, str]:
               and all(c in out for c in a.get("contains", []))
               and all(c not in out for c in a.get("not_contains", [])))
         return ok, f"exit={r.returncode} {out[:220]}"
-    if t in ("docx_text", "docx_comments_min", "docx_table_cols"):
+    if t == "text_file":
+        path = case_dir / a["path"]
+        if not path.is_file():
+            return False, f"{a['path']} 不存在"
+        text = path.read_text(encoding="utf-8", errors="replace")
+        bad = [f"缺少 {c}" for c in a.get("contains", []) if c not in text]
+        bad += [f"出现不该有的内容「{c}」" for c in a.get("not_contains", []) if c in text]
+        return not bad, "；".join(bad)
+    if t in ("docx_text", "docx_comments_min", "docx_images_min", "docx_table_cols"):
         path = case_dir / a["path"]
         if not path.is_file():
             return False, f"{a['path']} 不存在（没建节或建在别处）"
@@ -252,6 +263,11 @@ def eval_assert(a: dict, case_dir: Path, env: dict) -> tuple[bool, str]:
                     n = z.read("word/comments.xml").decode("utf-8").count("<w:comment ")
             ok = n >= a.get("min", 1)
             return ok, f"批注数 {n} < {a.get('min', 1)}"
+        if t == "docx_images_min":
+            with zipfile.ZipFile(path) as z:
+                n = sum(1 for name in z.namelist() if name.startswith("word/media/"))
+            ok = n >= a.get("min", 1)
+            return ok, f"内嵌图片 {n} 张 < {a.get('min', 1)}（图没贴进来，或贴在别的节）"
         from docx import Document
         d = Document(str(path))
         if not d.tables:

@@ -14,7 +14,7 @@ python3 tender-docx/scripts/docx_toolkit.py layout-adopt work/版式规格.md --
 python3 tender-docx/scripts/docx_toolkit.py layout-adopt <登记目录>/layout.md --set "标题一级=中文黑体、西文 Times New Roman｜三号（16 磅）｜加粗｜居中"
 python3 tender-docx/scripts/docx_toolkit.py layout-show
 python3 tender-docx/scripts/docx_toolkit.py layout-forget
-python3 tender-docx/scripts/docx_toolkit.py format-check --tender work/analysis/requirements-format.md "work/body/整本-投标文件.docx" --out work/格式合规.md
+python3 tender-docx/scripts/docx_toolkit.py format-check --tender work/analysis/requirements-format.md "投标文件-<项目>-<公司>.docx" --out work/格式合规.md
 ```
 
 读取全程只读：不改被读取的文件；原件不复制（历史标书里有价格与人名），只在规格表来源行
@@ -153,7 +153,7 @@ python3 tender-docx/scripts/docx_toolkit.py format-check --tender work/analysis/
 合册（或任一成品 docx）之后跑格式合规对照：
 
 ```bash
-python3 tender-docx/scripts/docx_toolkit.py format-check --tender work/analysis/requirements-format.md "work/body/整本-投标文件.docx" --out work/格式合规.md
+python3 tender-docx/scripts/docx_toolkit.py format-check --tender work/analysis/requirements-format.md "投标文件-<项目>-<公司>.docx" --out work/格式合规.md
 ```
 
 只比招标明说了的项（叶子级——字号、加粗、每条边距各算各的），判定三档：满足／不满足
