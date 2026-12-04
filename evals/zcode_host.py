@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """zcode_host.py — ZCode app-server 协议客户端（evals 的无头宿主）。
 
-为什么存在：CLI `-p` 无头跑锁定登录计划下发的默认模型（deepseek-flash，providerLabel
-「GPT」），其思考内容回放字段与中转端点要求的 `reasoning_text` 契约不匹配，长工具循环
-确定性 400（traceId 952d46ab…；evals.json _blocker 有完整记录）。app-server 协议支持
-按会话 setModel——注册表内可切 gpt-flash，工具循环实测稳定（GLM-5.3-Flash 不在 CLI
-注册表里，那是桌面侧火山通道的模型，CLI 的模型清单由登录计划下发）。
+为什么存在：CLI `-p` 无头跑锁定登录计划下发的默认模型。2026-11-29 时 deepseek-flash 的
+思考内容回放字段与中转端点要求的 `reasoning_text` 契约不匹配，长工具循环确定性 400
+（traceId 952d46ab…），当时按会话 setModel 切到 gpt-flash 避开；**2026-12-04 实测该契约
+问题已不存在**（deepseek-flash/low 四步工具迭代干净走完，宿主 app 升级后修复），且用户
+指示评测改回 deepseek-flash（＝deepseek-4.1-flash）——现缺省即 deepseek-flash/low
+（理由见 MODEL_DEEPSEEK_FLASH 注释；setModel 必须显式给 reasoningLevel，"enabled" 不被
+deepseek-flash 接受）。GLM-5.3-Flash 不在 CLI 注册表里，那是桌面侧火山通道的模型，CLI
+的模型清单由登录计划下发。
 
 协议未文档化，应答形状是 2026-11-29 用 Zod 报错逐形状试探钉住的（桌面客户端同款
 应答）：
@@ -41,6 +44,13 @@ ROOT = Path(__file__).resolve().parent.parent
 BUNDLED_CLI = "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs"
 
 # 注册表内可用模型（2026-11-29 实测：仅登录计划下发的两个；GLM-5.3-Flash 不在其中）
+# deepseek-flash＝deepseek-4.1-flash（用户 2026-12-04 指明；评测用它——2026-12-04 定）。
+# 契约要点：deepseek-flash 的 setModel 必须带显式 reasoningLevel，"enabled"（gpt-flash 的
+# 取值）不被接受，"low" 实测通过（"off" 也不行；2026-12-04 逐值扫注册表坐实）；
+# 2026-11-29 记录的「思考回放 reasoning_text 契约→长工具循环确定性 400」在 2026-12-04
+# 实测已不存在（四步工具迭代干净走完，宿主 app 升级后契约修复）。
+MODEL_DEEPSEEK_FLASH = {"providerId": "730a25ee-d03f-4eb9-967b-3abb2e866b5a",
+                        "modelId": "deepseek-flash", "reasoningLevel": "low"}
 MODEL_GPT_FLASH = {"providerId": "730a25ee-d03f-4eb9-967b-3abb2e866b5a",
                    "modelId": "gpt-flash", "reasoningLevel": "enabled"}
 
@@ -69,7 +79,7 @@ class ZcodeHost:
         self.proc = subprocess.Popen(cmd + ["app-server"], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                      text=True, env=env)
-        self.model = model or dict(MODEL_GPT_FLASH)
+        self.model = model or dict(MODEL_DEEPSEEK_FLASH)
         self.lines = []
         self._rid = 0  # 请求 id 计数器：实例内只增不减
         self._answered = set()

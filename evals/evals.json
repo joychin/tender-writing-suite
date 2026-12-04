@@ -326,8 +326,8 @@
   ],
   "host_model": {
     "providerId": "730a25ee-d03f-4eb9-967b-3abb2e866b5a",
-    "modelId": "gpt-flash",
-    "reasoningLevel": "enabled"
+    "modelId": "deepseek-flash",
+    "reasoningLevel": "low"
   },
-  "_host_note": "无头宿主=app-server 协议客户端（evals/zcode_host.py，按会话 setModel，不碰全局配置）。模型选 gpt-flash——CLI 注册表里只有登录计划下发的两个模型（deepseek-flash 工具循环有 reasoning_text 回传契约 bug；gpt-flash 实测稳定）；GLM-5.3-Flash 在桌面侧火山通道的注册表里，CLI 侧不可达。**宿主注入差异（2026-11-29 实测）**：CLI 会话注入的技能清单只有名称+文件路径（无描述原文），桌面会话才带描述——所以触发评测的路由提示词直接内嵌六个SKILL.md 的 description 原文（run_evals._skill_candidates 现读被测文件），测的就是改过的东西，方法学不依赖宿主注入行为。宿主 app 升级后协议若漂移，按 zcode_host.py docstring 的探针路径重新钉形状。"
+  "_host_note": "无头宿主=app-server 协议客户端（evals/zcode_host.py，按会话 setModel，不碰全局配置）。模型选 deepseek-flash（＝deepseek-4.1-flash，用户 2026-12-04 指示；gpt-flash 通道 12-03 起不稳）——setModel 必须显式给 reasoningLevel，gpt-flash 用 \"enabled\"、deepseek-flash 只认 \"low\"（\"enabled\"／\"off\" 实测被拒，逐值扫描见 zcode_host.py 注释）；2026-11-29 记录的 deepseek-flash reasoning_text 回传契约 bug（长工具循环确定性 400）在 2026-12-04 实测已不存在（四步工具迭代干净，宿主 app 升级后修复）；GLM-5.3-Flash 在桌面侧火山通道的注册表里，CLI 侧不可达。**宿主注入差异（2026-11-29 实测）**：CLI 会话注入的技能清单只有名称+文件路径（无描述原文），桌面会话才带描述——所以触发评测的路由提示词直接内嵌六个SKILL.md 的 description 原文（run_evals._skill_candidates 现读被测文件），测的就是改过的东西，方法学不依赖宿主注入行为。宿主 app 升级后协议若漂移，按 zcode_host.py docstring 的探针路径重新钉形状。"
 }
