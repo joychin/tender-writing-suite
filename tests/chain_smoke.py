@@ -645,9 +645,9 @@ def main() -> int:
         if (ws / "review" / "招标文件分析报告.html").is_file() else ""
     check("C23e 评审台页面：数据带落点形态与要点拆分、废标条款进登记表、图例与徽章认「废标」",
           code == 0 and '"carrier": "方案章"' in wb_html and '"split": ["数据加密处理"' in wb_html
-          and '"DQ-01": {' in wb_html and "红框＝废标条款" in wb_html and "DQ: \"废标 \"" in wb_html
+          and '"DQ-01": {' in wb_html and "红框＝废标条款" in wb_html and 'DQ: "废标 "' in wb_html
           and (not rp_html or ("function scoreExtra" in rp_html and '"carrier": "不设落点"' in rp_html)),
-          f"exit={code} report={bool(rp_html)} {out[:200]}")
+          f"exit={code} wb={wb_html[:200]}")
 
     # ---- C24–C26：带节文件的评分驱动工作区（节文件、批注、格式件 copy-from 都真跑命令建出来）----
     sb = fx.seed_scoring(WORK / "w-scoring-body")
@@ -691,6 +691,29 @@ def main() -> int:
     hints24 = [l for l in out.splitlines() if "篇幅偏薄" in l or "这项分拿不到" in l]
     check("C24d 篇幅与证据件提示不带内部编号（模型会把提示行转述进收尾汇报——D08 真跑转述过「SCORE-03，15 分」）",
           hints24 and not any(re.search(r"\b(?:SCORE|MAND|TPL|REQ|DQ)-\d+", l) for l in hints24), str(hints24)[:400])
+    code_s, out_s = tk("comment-remove", str(wb / "body" / "企业资质证书.docx"), "--all")
+    code, out, _ = gcheck()
+    check("C24e 壳节销号缺料批注后：证据件提示改说「贴入位还在」（触发是贴入位，不得谎称批注写着缺料——"
+          "2026-12-05 真机变异测试坐实话术与触发不符）",
+          code_s == 0 and "「企业资质证书」没有扫描件，贴入位还在——这项分拿不到" in out
+          and "批注写着缺料——这项分拿不到" not in out, f"rm={out_s[:80]} | {out[-500:]}")
+    # 断言完把批注挂回去：指引缺口列仍声明待补，批注不恢复会触发「缺口列声明待补、节内 0 条批注」
+    # 的一致性问题，下游 C26 的计数断言按批注在场的状态标定
+    tk("comment", str(wb / "body" / "企业资质证书.docx"), "--para", "P2",
+       "--text", "待补：企业资质证书扫描件（加盖公章）——请用户提供原件扫描件，贴入后销号")
+    code, out = _run(BR, "--work", wb, "--pages", "all")
+    pg_html = (wb / "review" / "写作进度.html").read_text(encoding="utf-8") \
+        if (wb / "review" / "写作进度.html").is_file() else ""
+    m_pg = re.search(r'<script type="application/json" id="progress-data">(.*?)</script>', pg_html, re.S)
+    pdata = json.loads(m_pg.group(1)) if m_pg else {}
+    check("C24f 进度页批注台账数据非空：壳节的待补批注进内嵌 payload（2026-12-05 真机变异测试："
+          "_comments_scan 的 per-file except 吞掉 para_text_full 的 TypeError——docx_toolkit.qn 未初始化——"
+          "有批注的节全部静默跳过，台账永远 0 条；修复＝scan 前调 require_docx 初始化全局；"
+          "「还没有批注」是模板 JS 兜底分支原文，断言必须解析内嵌 JSON 而不是 grep 原始 HTML）",
+          code == 0 and len(pdata.get("comments") or []) >= 2
+          and any("营业执照复印件扫描件" in c["text"] for c in pdata.get("comments") or [])
+          and all(c.get("text") for c in pdata.get("comments") or []),
+          f"exit={code} comments={json.dumps(pdata.get('comments'), ensure_ascii=False)[:200]}")
     fill([("T1R2C2", "数据安全保障方案"), ("T1R2C3", "3"), ("T1R3C2", "售后服务方案"), ("T1R3C3", "5"),
           ("T1R4C2", "企业资质"), ("T1R5C2", "价格分"), ("T1R5C3", "9")])
     code, out, _ = gcheck()

@@ -1274,14 +1274,17 @@ def score_landing_hints(work: Path, registry: dict, texts: dict) -> list[str]:
 
 
 def evidence_hints(work: Path, registry: dict, gdocs: dict, texts: dict) -> list[str]:
-    """证据件评分项的落点节没有扫描件、节内批注写着缺料（提示级）：这是丢分不是废标——
-    真实回放里缺的证书节没有贴入位行，只有两段说明和一条「缺料」批注，不点名就随成品交付。"""
+    """证据件评分项的落点节没有扫描件、节内批注写着缺料或贴入位还在（提示级）：这是丢分不是
+    废标——真实回放里缺的证书节没有贴入位行，只有两段说明和一条「缺料」批注，不点名就随成品
+    交付。触发理由照实说：有缺料批注说批注，批注销号后只剩贴入位就说贴入位（2026-12-05 真机
+    变异测试：销号后话术仍称「批注写着缺料」，与实际触发不符）。"""
     nodes = _outline_nodes(work)
     out: list[str] = []
     for cid, e in _new_form_scores(registry):
         if e.get("carrier") != "证据件" or not nodes:
             continue
         lacking = []
+        why = []
         for p in _landing_sections(work, nodes, cid):
             if p not in gdocs:
                 continue
@@ -1290,9 +1293,11 @@ def evidence_hints(work: Path, registry: dict, gdocs: dict, texts: dict) -> list
                          if re.search(r"缺料|待补|尚未|未提供|没有|无材料|暂无", c)), "")
             if not n_img and (note or "此处贴入" in texts.get(p, ("",))[0]):
                 lacking.append(f"「{p.stem}」")
+                why.append("节内批注写着缺料" if note else "贴入位还在")
         if lacking:
             out.append(f"评分项「{e['text']}」（证据件，{e.get('score') or '—'} 分）：{'、'.join(lacking)}"
-                       f"没有扫描件，节内批注写着缺料——这项分拿不到：有材料就贴，没有就向用户点名确认是否放弃")
+                       f"没有扫描件，{'、'.join(dict.fromkeys(why))}——这项分拿不到："
+                       f"有材料就贴，没有就向用户点名确认是否放弃")
     return out
 
 

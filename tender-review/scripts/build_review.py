@@ -495,6 +495,9 @@ def _comments_scan(work: Path) -> list[dict]:
     except ImportError:
         require_docx()
         return out
+    require_docx()   # 初始化 docx_toolkit 的 qn 等模块全局（幂等）——para_text_full 引用它们；
+                     # 只 import 不调用的话 qn 停在 None，有批注的节在 scan 里 TypeError、被下面
+                     # 的 except 整文件静默跳过，批注台账永远 0 条（2026-12-05 真机坐实，C23f）
     for path in cands:
         try:
             doc = docx.Document(str(path))
