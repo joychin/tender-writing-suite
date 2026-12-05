@@ -13,7 +13,7 @@ examples_en:
   - "The outline is approved — start writing the sections"
   - "Continue with the next technical section"
   - "Check the commitment figures and duplicated content"
-version: 2.7.3
+version: 2.8.0
 author: 灵燕智能
 ---
 
@@ -105,6 +105,10 @@ python3 scripts/check_writing.py --json work/review/check-result.json   # 落盘
   是否等于合价、合计对不对、大小写是否一致、各处总价是否一致、表格与图片版式、
   内部对账编号外泄等），不改变校验结论；那张表随收尾汇报原样贴给用户，用户说修
   才动文件。
+- **递交前自检随全局校验跑**（废标清单带「核对方式」列才有）：回显最前面的
+  〔递交前自检〕块——红灯（响应有效期写短了、报价超最高限价、偏离表有负偏离、
+  报价表空格、必交件还是没料的壳）逐条处理，写错的回节文件改、缺的材料向用户
+  点名；读不出与人工核对清单（签字盖章、密封这类脚本核不了的）原样进收尾汇报置顶。
 
 ## 链尾 HARD-GATE
 

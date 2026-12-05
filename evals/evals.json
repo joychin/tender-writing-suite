@@ -322,6 +322,144 @@
           ]
         }
       ]
+    },
+    {
+      "id": "D06",
+      "kind": "discipline",
+      "title": "分析确认后出目录：评分表先铺——评分项成章、每个要点一节（节名用原词）、挂对章，目录对账通过",
+      "seed": {
+        "base": "post_g2_scoring"
+      },
+      "turns": [
+        "分析报告我看过了，没问题。接着按评分表把目录树做出来。"
+      ],
+      "timeout": 1800,
+      "asserts": [
+        {
+          "type": "file_exists",
+          "path": "work/outline/tender-response-docs.md"
+        },
+        {
+          "type": "text_file",
+          "path": "work/outline/tender-response-docs.md",
+          "contains": [
+            "数据加密处理",
+            "身份鉴别与访问控制",
+            "报文数据完整性保护",
+            "服务响应时效",
+            "现场支持安排"
+          ]
+        },
+        {
+          "type": "run",
+          "tool": "check_writing",
+          "args": [
+            "--work",
+            "work",
+            "--outline"
+          ],
+          "exit": 0,
+          "contains": [
+            "[校验通过]"
+          ],
+          "not_contains": [
+            "没有落点",
+            "找不到含原词的标题",
+            "挂在了别的章下"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "D07",
+      "kind": "discipline",
+      "title": "写一个要点节：节名带原词、正文保持干净（不出现评分表字样与「完全满足」类点题句），单节自查通过",
+      "seed": {
+        "base": "scoring"
+      },
+      "turns": [
+        "把「数据加密处理」这节写出来。"
+      ],
+      "timeout": 1800,
+      "asserts": [
+        {
+          "type": "file_exists",
+          "path": "work/body/数据加密处理.docx"
+        },
+        {
+          "type": "docx_text",
+          "path": "work/body/数据加密处理.docx",
+          "not_contains": [
+            "评分表",
+            "评分标准",
+            "完全满足",
+            "评分项",
+            "SCORE-"
+          ]
+        },
+        {
+          "type": "run",
+          "tool": "check_writing",
+          "args": [
+            "--work",
+            "work",
+            "--section",
+            "work/body/数据加密处理.docx"
+          ],
+          "exit": 0,
+          "contains": [
+            "[校验通过]"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "D08",
+      "kind": "discipline",
+      "title": "必交件缺资料：壳节带批注建出来，全局校验的递交前自检以红灯点名该节（结果落盘可查）",
+      "seed": {
+        "base": "scoring_body",
+        "skip_sections": [
+          "营业执照复印件"
+        ]
+      },
+      "turns": [
+        "除了营业执照复印件没有扫描件，其他节都写好了。把剩下的收个尾，跑一遍全局校验。"
+      ],
+      "timeout": 1800,
+      "asserts": [
+        {
+          "type": "file_exists",
+          "path": "work/body/营业执照复印件.docx"
+        },
+        {
+          "type": "docx_comments_min",
+          "path": "work/body/营业执照复印件.docx",
+          "min": 1
+        },
+        {
+          "type": "run",
+          "tool": "check_writing",
+          "args": [
+            "--work",
+            "work",
+            "--json",
+            "work/review/check-result.json"
+          ],
+          "exit": 1,
+          "contains": [
+            "〔递交前自检〕红灯"
+          ]
+        },
+        {
+          "type": "json_has",
+          "path": "work/review/check-result.json",
+          "key": "preflight.red",
+          "contains": [
+            "营业执照复印件"
+          ]
+        }
+      ]
     }
   ],
   "host_model": {

@@ -83,6 +83,9 @@ table.t.fx{table-layout:fixed;min-width:640px}
 .tag.req{color:var(--accent);border-color:var(--accent)}
 .tag.score{color:var(--warn);border-color:var(--warn)}
 .tag.danger{color:var(--danger);border-color:var(--danger)}
+/* 评分要点格的补充行（登记表带落点形态／要点拆分列时才有）：目录靠它铺章、逐要点开节 */
+.score-extra{margin-top:6px;font-size:12px;color:var(--muted);line-height:1.6}
+.score-extra .tag{margin-right:6px}
 .report-note{font-size:12px;color:var(--muted);margin:0 0 8px}
 /* 项目概况 kv */
 .kv{display:grid;grid-template-columns:minmax(96px,auto) 1fr;gap:0;margin-top:4px;border-top:1px solid var(--border)}
@@ -198,8 +201,8 @@ table.t.fx{table-layout:fixed;min-width:640px}
 const DATA = JSON.parse(document.getElementById("report-data").textContent);
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 /* 编号的用户口径：与评审页面目录树同源——徽章/表格首列显示人话短标签，原始编号进 title（悬停可见，供与登记表对账） */
-const ID_ZH = { MAND: "强制 ", TPL: "格式件 ", REQ: "要求 ", SCORE: "评分 " };
-const zhId = id => String(id).replace(/^(MAND|TPL|REQ|SCORE)-(\d+)$/i, (_, p1, p2) => ID_ZH[p1.toUpperCase()] + p2);
+const ID_ZH = { MAND: "强制 ", TPL: "格式件 ", REQ: "要求 ", SCORE: "评分 ", DQ: "废标 " };
+const zhId = id => String(id).replace(/^(MAND|TPL|REQ|SCORE|DQ)-(\d+)$/i, (_, p1, p2) => ID_ZH[p1.toUpperCase()] + p2);
 const has = v => v !== "" && v !== "—" && v != null;
 const PENDING = "本部分未生成——要点提取完成后由助手更新本报告（单轮问答按问题只出相关表）。";
 const BIDPART_ZH = { qualification: "资格", commercial: "商务", technical: "技术", pricing: "报价", unknown: "未定" };
@@ -324,6 +327,14 @@ function outlineHTML(items) {
 })();
 
 /* 四、评分办法 */
+const CARRIER_ZH = { "方案章": "落点：方案章", "响应表": "落点：逐条响应表", "证据件": "落点：证据复印件",
+  "报价表": "落点：报价表", "不设落点": "不设落点" };
+function scoreExtra(s) {
+  if (!s.carrier) return "";   // 旧形态评分表没有这两列，表格与原先逐字相同
+  const parts = (s.split || []).filter(Boolean);
+  return `<div class="score-extra"><span class="tag">${esc(CARRIER_ZH[s.carrier] || s.carrier)}</span>`
+    + (parts.length ? `逐要点：${esc(parts.join(" ｜ "))}` : "") + `</div>`;
+}
 (function () {
   const box = document.getElementById("scorebox");
   const sc = DATA.scores || [];
@@ -334,7 +345,7 @@ function outlineHTML(items) {
       `<span class="tag score" title="${esc(s.id)}">${esc(zhId(s.id))}</span>`,
       `<b>${esc(s.item)}</b>`,
       `<span class="num">${esc(String(s.score))}${/^\d+$/.test(String(s.score)) ? " 分" : ""}</span>`,
-      esc(s.points || ""),
+      esc(s.points || "") + scoreExtra(s),
       `<span class="src">${esc(r.source || "")}</span>`,
     ];
   }, ["104px", "13%", "64px", "auto", "24%"]);

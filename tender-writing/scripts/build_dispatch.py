@@ -17,7 +17,7 @@
 退出，不产半批（拼装节与未拼装节信息不对称比失败更糟）。
 
 批次文件结构（块序固定）：任务行 / 开工纪律 / 脚本绝对路径 / 今天日期 /
-逐节块【第 i 节】（输出路径·模式·图示·要求原文·素材名片·缺口原文）/
+逐节块【第 i 节】（输出路径·模式·图示·要求原文·本节评分要点·素材名片·缺口原文）/
 承诺清单全文 / 兄弟节开头摘要 / 用户要求（work/用户要求.md 有条目才出现）/
 写作方法论全文（section-writing.md 内联）。
 
@@ -62,8 +62,9 @@ from docx_toolkit import build_tree, parse_outline, sanitize_name  # noqa: E402
 
 SCRIPTS_DIR = Path(__file__).parent
 METHOD_PATH = SCRIPTS_DIR.parent / "references" / "section-writing.md"
-INTERNAL_ID_RE = re.compile(r"(?:MAND|TPL|REQ|SCORE)-\d{1,3}[、，]?\s*")
-BARE_ID_RE = re.compile(r"^(MAND|TPL|REQ|SCORE)-\d{1,3}$", re.I)
+INTERNAL_ID_RE = re.compile(r"(?:MAND|TPL|REQ|SCORE|DQ)-\d{1,3}[、，]?\s*")
+BARE_ID_RE = re.compile(r"^(MAND|TPL|REQ|SCORE|DQ)-\d{1,3}$", re.I)
+_ID_NORM_RE = re.compile(r"^(MAND|TPL|REQ|SCORE|DQ)-0*(\d{1,3})$", re.I)
 
 
 def _read(path: Path) -> str:
@@ -161,6 +162,27 @@ def _out_path(work: Path, title: str, vol: str, multi: bool) -> str:
     return f"{work.as_posix()}/body/{rel}"
 
 
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", "", s or "")
+
+
+def _score_lines(e: dict) -> list[str]:
+    """评分依据展开。登记表是新形态（带落点形态／要点拆分／满分档列）时把分值、评分要点、
+    满分档、逐要点词组都带给写手——子任务只拿这份说明书，评分表原文不在它的语境里；
+    旧形态照旧只给评分项名与出处（输出逐字不变）。"""
+    if "carrier" not in e:
+        return [f"- {e['text']}（出处：{e['source']}）"]
+    out = [f"- 评分项「{e['text']}」：{e.get('score') or '—'} 分，落点形态={e['carrier']}"
+           f"（出处：{e['source']}）"]
+    if e.get("points"):
+        out.append(f"  评分要点：{e['points']}")
+    if e.get("split"):
+        out.append(f"  要点拆分（每个要点一节，节名用要点原词）：{'｜'.join(e['split'])}")
+    if e.get("band") and e["band"] != "—":
+        out.append(f"  满分档：{e['band']}")
+    return out
+
+
 def _req_lines(basis: str, registry: dict[str, dict]) -> tuple[list[str], list[str]]:
     """依据列 ID → 「- 要求原文（出处：…）」行；(解析出的行, 未知 ID 列表)。"""
     out: list[str] = []
@@ -170,15 +192,34 @@ def _req_lines(basis: str, registry: dict[str, dict]) -> tuple[list[str], list[s
             if tok not in ("—", ""):
                 out.append(f"- {tok}")
             continue
-        cid = tok.upper()
-        m = re.match(r"^(MAND|TPL|REQ|SCORE)-0*(\d{1,3})$", cid)
-        cid = f"{m.group(1)}-{int(m.group(2)):02d}"
+        m = _ID_NORM_RE.match(tok)
+        cid = f"{m.group(1).upper()}-{int(m.group(2)):02d}"
         entry = registry.get(cid)
         if not entry:
             unknown.append(tok)
             continue
-        out.append(f"- {entry['text']}（出处：{entry['source']}）")
+        if entry["type"] == "SCORE":
+            out += _score_lines(entry)
+        elif entry["type"] == "DQ":
+            out.append(f"- 废标条款（触犯即出局）：{entry['text']}（触发：{entry.get('trigger') or '—'}；"
+                       f"后果：{entry.get('consequence') or '—'}；出处：{entry['source']}）")
+        else:
+            out.append(f"- {entry['text']}（出处：{entry['source']}）")
     return out, unknown
+
+
+def _section_points(title: str, basis: str, registry: dict[str, dict]) -> list[tuple[str, str]]:
+    """本节标题对应的评分要点：(评分项名, 要点词组)。节名含要点原词（「原词（补充）」也算）即算。"""
+    out: list[tuple[str, str]] = []
+    for tok in [t.strip() for t in re.split(r"[,，、]", basis) if t.strip()]:
+        m = _ID_NORM_RE.match(tok)
+        if not m:
+            continue
+        e = registry.get(f"{m.group(1).upper()}-{int(m.group(2)):02d}") or {}
+        for ph in e.get("split") or []:
+            if _norm(ph) in _norm(title):
+                out.append((e["text"], ph))
+    return out
 
 
 def _material_cards(material: str, work: Path) -> list[str]:
@@ -272,11 +313,13 @@ def build(work: Path, sections_arg: str, out_dir: Path) -> Path:
     titles = "、".join(t for t, _r, _v in picked)
     blocks.append(f"【写节任务】{titles}（共 {len(picked)} 节，逐节完成：建节→注入/撰写→修订"
                   f"→跑 check_writing.py --section 自查，全节自查通过再收尾）")
+    # 废标条款编号（DQ-xx）只在登记表是新形态时存在——旧形态的批次与原先逐字相同
+    kinds = "MAND/TPL/REQ/SCORE" + ("/DQ" if any(e["type"] == "DQ" for e in registry.values()) else "")
     blocks.append(
         "〔系统附：本批派发上下文（程序生成，直接使用）。开工纪律——输出路径（工作区根"
         "相对路径，按所写路径直接用，不自拼 body/）、要求原文、承诺值、素材名片全部在下方："
         "开局禁止 ls/glob 探测目录；禁止检索或使用 "
-        "MAND/TPL/REQ/SCORE 内部编号（要求已按原文解析给出，编号不在你的语境）；"
+        f"{kinds} 内部编号（要求已按原文解析给出，编号不在你的语境）；"
         "无需再读写作指引/关键事实与承诺；直接从第一节开工。〕")
     blocks.append(f"脚本绝对路径：check_writing.py 在 {SCRIPTS_DIR}；"
                   f"docx_toolkit.py 在 {_DOCX_SCRIPTS}"
@@ -292,6 +335,14 @@ def build(work: Path, sections_arg: str, out_dir: Path) -> Path:
         reqs, _u = _req_lines(row[2], registry)
         lines.append("要求清单（正文呼应要求本身或原文真实条款号，编号一个不写进正文）：")
         lines += [f"  {r}" for r in reqs] if reqs else ["  —（无登记依据）"]
+        # 要点节写法：节名已是评分要点原词（评标人按原词找答案），正文直接写方案——
+        # 点题句、「完全满足」、评分表字样都不进成品（用户 2026-12-04 定）
+        pts = _section_points(title, row[2], registry)
+        if pts:
+            lines.append("本节对应的评分要点：" + "；".join(f"「{ph}」（评分项「{item}」）" for item, ph in pts)
+                         + "——节名已是要点原词，正文直接写方案：不写「本节对应评分项」类点题句、"
+                           "不写「完全满足」、不出现评分表／评分标准字样；分值与满分档只用来定篇幅和深度，"
+                           "不进正文")
         lines.append("素材名片（拷贝授权范围；docx 原件用 copy-from 按行号区间保真注入，"
                      "禁止凭文本自写素材）：" if row[3].strip() not in ("", "—") else "素材：—（无素材节）")
         if row[3].strip() not in ("", "—"):

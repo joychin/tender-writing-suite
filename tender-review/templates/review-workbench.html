@@ -89,6 +89,7 @@ code{font-family:var(--mono);font-size:12px;background:var(--line-soft);padding:
 .badge.TPL{color:var(--info);background:var(--info-soft)}
 .badge.REQ{color:var(--brand);background:var(--brand-soft)}
 .badge.SCORE{color:var(--warn);background:var(--warn-soft)}
+.badge.DQ{color:var(--danger);background:var(--danger-soft);box-shadow:inset 0 0 0 1px var(--danger-line)}
 .chip{display:inline-block;font-size:11px;padding:0 7px;line-height:19px;border-radius:var(--r-sm);border:1px solid var(--line);color:var(--ink-2);white-space:nowrap}
 .chip.warn{color:var(--warn);border-color:var(--warn);background:var(--warn-soft)}
 .chip.ok{color:var(--ok);border-color:var(--ok);background:var(--ok-soft)}
@@ -646,12 +647,12 @@ function renderStructBar() {
 }
 function nodeBadges(n) {
   const ids = [...new Set([...(n.src || []), ...((n.desc && n.desc.理由来源 ? n.desc.理由来源 : "").split(/[,，、]/).filter(Boolean))])];
-  return ids.filter(id => /^(MAND|TPL|REQ|SCORE)-\d+$/i.test(id));
+  return ids.filter(id => /^(MAND|TPL|REQ|SCORE|DQ)-\d+$/i.test(id));
 }
 /* 编号的用户口径：徽章/图例/弹窗标题一律人话短标签，原始编号退到 title 与溯源弹窗（对账、与登记表核对用） */
-const ID_ZH = { MAND: "强制 ", TPL: "格式件 ", REQ: "要求 ", SCORE: "评分 " };
-const TYPE_ZH = { MAND: "资格/强制条款", TPL: "格式件（招标方给定）", REQ: "商务技术要求", SCORE: "评分项" };
-function zhId(id) { return String(id).replace(/^(MAND|TPL|REQ|SCORE)-(\d+)$/i, (_, p1, p2) => ID_ZH[p1.toUpperCase()] + p2); }
+const ID_ZH = { MAND: "强制 ", TPL: "格式件 ", REQ: "要求 ", SCORE: "评分 ", DQ: "废标 " };
+const TYPE_ZH = { MAND: "资格/强制条款", TPL: "格式件（招标方给定）", REQ: "商务技术要求", SCORE: "评分项", DQ: "废标条款（触犯即出局）" };
+function zhId(id) { return String(id).replace(/^(MAND|TPL|REQ|SCORE|DQ)-(\d+)$/i, (_, p1, p2) => ID_ZH[p1.toUpperCase()] + p2); }
 function renderVolumes() {
   const host = $("#volumes"); host.innerHTML = "";
   const q = S.treeSearch.trim().toLowerCase();
@@ -666,7 +667,7 @@ function renderVolumes() {
     ib.onclick = () => legendEl.hidden = !legendEl.hidden;
     head.appendChild(ib); volEl.appendChild(head);
     const legendEl = document.createElement("div"); legendEl.className = "legend";
-    legendEl.innerHTML = `<span class="lead">彩色标签＝这一章和招标文件的关系：</span><span class="badge MAND">红＝缺了就废标的强制要求</span><span class="badge TPL">蓝＝招标方给定的格式模板</span><span class="badge REQ">绿＝商务技术要求</span><span class="badge SCORE">黄＝评审打分项</span><span class="lg-act">点任何标签看招标原文</span>`;
+    legendEl.innerHTML = `<span class="lead">彩色标签＝这一章和招标文件的关系：</span><span class="badge MAND">红＝缺了就废标的强制要求</span><span class="badge TPL">蓝＝招标方给定的格式模板</span><span class="badge REQ">绿＝商务技术要求</span><span class="badge SCORE">黄＝评审打分项</span><span class="badge DQ">红框＝废标条款（触犯即出局）</span><span class="lg-act">点任何标签看招标原文</span>`;
     volEl.appendChild(legendEl);
     if (v.scope) { const sc = document.createElement("div"); sc.className = "scope"; sc.textContent = "编制说明：" + v.scope; volEl.appendChild(sc); }
     const rows = document.createElement("div"); rows.className = "rows";
@@ -1034,7 +1035,7 @@ function renderGuideDetail() {
   /* 依据 */
   const basis = B("依据");
   const curBasis = getGuideField(key, "basis") ?? (row && row.basis) ?? "";
-  const ids = curBasis.split(/[,，、\s]+/).filter(x => /^(MAND|TPL|REQ|SCORE)-\d+$/i.test(x));
+  const ids = curBasis.split(/[,，、\s]+/).filter(x => /^(MAND|TPL|REQ|SCORE|DQ)-\d+$/i.test(x));
   if (!ids.length) {
     const p = document.createElement("p"); p.className = "muted small";
     p.textContent = "本节没有关联登记编号——按模式与招标格式件写作（模板填充/附件类，或补依据后重新生成指引）。";
@@ -1042,8 +1043,8 @@ function renderGuideDetail() {
   }
   if (ids.length) {
     const sum = document.createElement("div"); sum.style.marginTop = "8px";
-    const sc = ids.filter(i => i.startsWith("SCORE")), md = ids.filter(i => i.startsWith("MAND"));
-    sum.innerHTML = `<span class="stance">依据概览</span><span class="small muted">${sc.length ? `${sc.length} 条评分（${sc.map(i => (DATA.registry[i] || {}).score || "分值未详").join("、")}） · ` : ""}${md.length ? `${md.length} 条强制要求 · ` : ""}${ids.length - sc.length - md.length} 条其他</span>`;
+    const sc = ids.filter(i => i.startsWith("SCORE")), md = ids.filter(i => i.startsWith("MAND")), dq = ids.filter(i => i.startsWith("DQ"));
+    sum.innerHTML = `<span class="stance">依据概览</span><span class="small muted">${sc.length ? `${sc.length} 条评分（${sc.map(i => (DATA.registry[i] || {}).score || "分值未详").join("、")}） · ` : ""}${md.length ? `${md.length} 条强制要求 · ` : ""}${dq.length ? `${dq.length} 条废标条款 · ` : ""}${ids.length - sc.length - md.length - dq.length} 条其他</span>`;
     basis.appendChild(sum);
     for (const id of ids) {
       const r = (DATA.registry || {})[id];
@@ -1199,7 +1200,8 @@ function renderTodos() {
     d.appendChild(b); host.appendChild(d);
   };
   const pr = pendingPromises();
-  const uncov = (DATA.scores || []).filter(s => !scoreCoverNames(s.id).length);
+  /* 不设落点的评分行（成交规则这类说明行）目录里本就不该有落点，不算漏排 */
+  const uncov = (DATA.scores || []).filter(s => s.carrier !== "不设落点" && !scoreCoverNames(s.id).length);
   const gRows = DATA.guide.rows || [];
   const unassigned = gRows.length ? (function () { const pre = DATA.volumes.length > 1; let n = 0; for (const [vn, vv] of Object.entries(S.vol)) (function w(ns) { for (const nn of ns) { const key = pre ? vn + "/" + nn.text : nn.text; if (!nn.children.length && !["封面", "目录"].includes(nn.text) && !rowByKey(key) && !DATA.written_keys.includes(key)) n++; w(nn.children); } })(vv.nodes); return n; })() : 0;
   let any = false;

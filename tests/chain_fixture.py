@@ -39,9 +39,77 @@ ATTACH_SECTION = "附件：资质证书复印件"
 CERT_NAME = "ISO9001 质量管理体系认证证书"
 CERT_PNG = "iso9001.png"   # 放工作目录根目录——不为它新增目录（目录名不新增汉字，用户 2026-12-03 定）
 
+# 评分驱动形态（chain_smoke C21 起、evals D06–D08）的招标件原文。评分表两层（评分项 → 枚举要点）
+# 与真实评分表同形；登记表的出处行号从这些句子在解析 md 里的位置现读（line_of），不写死。
+SCORING_TEXT = {
+    "准确率": "数据标注准确率不低于 98%，抽检不合格的批次须在 3 个工作日内返工。",
+    "价格分": "价格分统一按低价优先法计算，以有效响应报价中的最低价为基准价，不得并列打分。",
+    "数据安全": "数据安全保障方案（30 分）：包括但不限于数据加密处理、身份鉴别与访问控制、"
+              "报文数据完整性保护；方案完整、措施具体、可操作性强的得 25-30 分，"
+              "方案较完整、措施较具体的得 15-24 分，方案一般、措施基本可行的得 1-14 分。",
+    "售后": "售后服务方案（15 分）：包括但不限于服务响应时效、现场支持安排；"
+          "响应及时、安排合理的得 10-15 分，响应较及时、安排较合理的得 1-9 分。",
+    "资质": "企业资质（10 分）：具有有效的 ISO27001 信息安全管理体系认证证书的得 5 分，"
+          "具有 ISO9001 质量管理体系认证证书的得 5 分，须提供证书复印件并加盖公章，不提供不得分。",
+    "成交规则": "成交规则：得分相同的，报价低者优先；报价也相同的，技术分高者优先。",
+    "有效期": "响应文件有效期不足 90 天的，其响应文件无效。",
+    "限价": "供应商磋商总价超过最高限价 2000000 元的，响应文件无效。",
+    "负偏离": "采购需求出现负偏离的，响应文件无效。",
+    "执照": "未提供营业执照复印件（加盖公章）的，响应文件无效。",
+    "漏填": "分项报价表漏填单价或合价的，视为已包含在其它单价或合价内。",
+    "格式": "未按规定格式、内容和要求编制响应文件的，响应文件无效。",
+    "密封": "未按规定密封、签署、盖章的响应文件，采购人拒收。",
+    "逾期": "逾期送达的响应文件，采购人不予接收。",
+    "拒签": "成交供应商无正当理由拒不签订合同的，取消成交资格。",
+    "组成": "响应文件由报价一览表、响应函、偏离表、营业执照复印件、其他资信资料、授权委托书、"
+          "评分索引表组成。",
+}
+# 评分登记表（evaluation.md）：评分项｜分值｜落点形态｜评分要点｜要点拆分｜满分档｜出处键
+SCORING_TABLE = (
+    ("价格分", "30", "报价表", SCORING_TEXT["价格分"], "—", "—", "价格分", "第四章"),
+    ("数据安全保障方案", "30", "方案章", SCORING_TEXT["数据安全"],
+     "数据加密处理｜身份鉴别与访问控制｜报文数据完整性保护", "方案完整、措施具体、可操作性强的得 25-30 分",
+     "数据安全", "第四章"),
+    ("售后服务方案", "15", "方案章", SCORING_TEXT["售后"], "服务响应时效｜现场支持安排",
+     "响应及时、安排合理的得 10-15 分", "售后", "第四章"),
+    ("企业资质", "10", "证据件", SCORING_TEXT["资质"], "—", "不提供不得分", "资质", "第四章"),
+    ("成交规则", "—", "不设落点", SCORING_TEXT["成交规则"], "—", "—", "成交规则", "第四章"),
+)
+# 废标清单（disqualification.md）：条款摘要｜触发条件｜后果｜出处键｜自检项｜核对方式
+# 自检项 5 类各一条、文件内人工 1 条、递交动作 2 条、无关 1 条——行序即 DQ-01…DQ-09
+SCORING_DQ = (
+    ("响应文件有效期不足", "有效期短于 90 天", "响应文件无效", "有效期", "响应有效期", "自动"),
+    ("报价超过最高限价", "磋商总价高于 2000000 元", "响应文件无效", "限价", "报价上限", "自动"),
+    ("采购需求出现负偏离", "偏离表出现任一负偏离（零容忍）", "响应文件无效", "负偏离", "负偏离", "自动"),
+    ("未提供营业执照复印件", "响应文件里没有营业执照复印件（加盖公章）", "响应文件无效", "执照", "必交件齐全", "自动"),
+    ("分项报价表漏填单价或合价", "单价或合价格为空", "视为已包含在其它单价或合价内", "漏填", "报价表空格", "自动"),
+    ("未按规定格式、内容和要求编制", "响应文件未按格式件填写、签字、盖章", "响应文件无效", "格式", "—", "文件内人工"),
+    ("未按规定密封、签署、盖章", "密封、签章不合要求", "采购人拒收", "密封", "—", "递交动作"),
+    ("逾期送达", "截止时间后送达", "不予接收", "逾期", "—", "递交动作"),
+    ("成交后无正当理由拒签合同", "成交供应商拒签", "取消成交资格", "拒签", "—", "无关"),
+)
+# 三层目录：册 → 评分项章 → 要点节（「明确响应全做在标题上」：节名=要点原词）
+SCORING_TREE = (
+    "封面", "目录", "评分索引表", "报价一览表", "响应函", "偏离表", "营业执照复印件",
+    "数据安全保障方案", "  数据加密处理", "  身份鉴别与访问控制", "  报文数据完整性保护",
+    "售后服务方案", "  服务响应时效", "  现场支持安排",
+    "企业资质证书", "其他资信资料", "授权委托书",
+)
+SCORING_TAGS = {
+    "评分索引表": "MAND-05, TPL-02", "报价一览表": "MAND-01, SCORE-01, DQ-02, DQ-05",
+    "响应函": "MAND-02, DQ-01", "偏离表": "MAND-03, DQ-03, REQ-01, REQ-02", "营业执照复印件": "MAND-04, DQ-04",
+    "数据安全保障方案": "SCORE-02", "数据加密处理": "SCORE-02", "身份鉴别与访问控制": "SCORE-02",
+    "报文数据完整性保护": "SCORE-02", "售后服务方案": "SCORE-03", "服务响应时效": "SCORE-03",
+    "现场支持安排": "SCORE-03", "企业资质证书": "SCORE-04", "其他资信资料": "TPL-01",
+    "授权委托书": "TPL-03, DQ-06",
+}
 
-def build_tender(path: Path) -> None:
-    """造招标文件.docx：概况/商务/评审三章 + 三张格式件表 + 一行明文排版要求。"""
+
+def build_tender(path: Path, scoring: bool = False) -> None:
+    """造招标文件.docx：概况/商务/评审三章 + 三张格式件表 + 一行明文排版要求。
+
+    scoring=True 出评分驱动形态（seed_scoring 用）：多出采购需求、评分办法、无效响应三章，
+    评分索引表换成四行待填的空表（chain_smoke C25 逐评分项填）；基线形态一字不动。"""
     d = Document()
 
     def table(rows, cols, widths_cm):
@@ -60,15 +128,33 @@ def build_tender(path: Path) -> None:
     d.add_paragraph(f"采购人：{BUYER}")
     d.add_paragraph("第二章 商务条款")
     d.add_paragraph("交付工期：自合同签订之日起 90 日历天内完成全部交付并通过验收。")
-    d.add_paragraph("第三章 评审办法")
+    if scoring:
+        d.add_paragraph("第三章 采购需求")
+        d.add_paragraph(SCORING_TEXT["准确率"])
+        d.add_paragraph("第四章 评分办法")
+        d.add_paragraph("本项目采用综合评分法，总分 100 分，其中价格分 30 分、商务分 15 分、技术分 55 分。")
+    else:
+        d.add_paragraph("第三章 评审办法")
     d.add_paragraph("评分索引表")
-    t2 = table(3, 3, (2.6, 8.4, 3.6))
+    t2 = table(5 if scoring else 3, 3, (2.6, 8.4, 3.6))
     for i, s in enumerate(("序号", "评分因素", "页码")):
         t2.cell(0, i).text = s
-    t2.cell(1, 0).text = "一、履约能力"
-    t2.cell(1, 0).merge(t2.cell(1, 1))
-    t2.cell(2, 0).text = "1"
+    if scoring:
+        for ri in range(1, 5):
+            t2.cell(ri, 0).text = str(ri)
+    else:
+        t2.cell(1, 0).text = "一、履约能力"
+        t2.cell(1, 0).merge(t2.cell(1, 1))
+        t2.cell(2, 0).text = "1"
+    if scoring:
+        for key in ("价格分", "数据安全", "售后", "资质", "成交规则"):
+            d.add_paragraph(SCORING_TEXT[key])
+        d.add_paragraph("第五章 无效响应与递交")
+        for key in ("有效期", "限价", "负偏离", "执照", "漏填", "格式", "密封", "逾期", "拒签"):
+            d.add_paragraph(SCORING_TEXT[key])
     d.add_paragraph("第七章 响应文件格式")
+    if scoring:
+        d.add_paragraph(SCORING_TEXT["组成"])
     d.add_paragraph("五、其他资信资料")
     d.add_paragraph("其他资信资料")
     t1 = table(3, 4, (3.4, 4.2, 3.6, 3.4))
@@ -435,3 +521,270 @@ def seed_supplement(base: Path) -> dict:
     s["book"] = next(iter(base.glob("投标文件-*.docx")))    # 成品落工作目录根目录（work/ 的上一级）
     s["attach"], s["png"] = attach, png
     return s
+
+
+# ---- 评分驱动形态（chain_smoke C21 起、evals D06–D08）----
+# 登记表用新表头：评分表带「落点形态／要点拆分／满分档」，废标清单带「自检项／核对方式」；
+# 目录是「册 → 评分项章 → 要点节」三层（明确响应全做在标题上：节名=要点原词）。基线形态
+# （seed）一字不动——「登记表是旧形态时输出不变」靠它当阴性对照。出处行号一律从解析 md 现读。
+_COVERAGE = "\n## coverage\n\n- 已检查：第一至第七章全文\n- 未检查：无\n"
+
+
+def line_of(md_text: str, needle: str) -> int:
+    """needle 所在的解析 md 行号（1 起）——出处行号不写死，解析产物变了夹具自己跟得上。"""
+    return next(i for i, ln in enumerate(md_text.splitlines(), 1) if needle in ln)
+
+
+def seed_scoring(base: Path, stage: str = "stage5") -> dict:
+    """评分驱动形态的语义产物（分析六表 → 目录树 → 写作指引与承诺清单）。
+
+    stage="post_g2" 只到分析确认（G1、G2）：目录由被测模型自己出（评测 D06）；缺省 stage5
+    到 G4（目录、指引、承诺清单齐，节文件由 build_scoring_sections 建）。返回句柄同
+    seed_parse（work/tender/parse/ranges），另带 idx=评分索引表在招标件里的行号区间。"""
+    base.mkdir(parents=True, exist_ok=True)
+    work = base / "work"
+    for d in ("outline", "analysis", "body", "review"):
+        (work / d).mkdir(parents=True, exist_ok=True)
+    tender = base / "招标文件.docx"
+    build_tender(tender, scoring=True)
+    r = run_parse(tender, work / "parse")
+    assert r.returncode == 0, r.stdout + r.stderr
+    write_sources(work, tender)
+    md = read_parsed_md(work, tender)
+    ranges = {"资信": table_range(md, "其他资信资料"), "评分": table_range(md, "评分索引表"),
+              "授权": table_range(md, "法定代表人授权委托书")}
+
+    def src(key: str, chapter: str) -> str:
+        return f"招标文件.docx {chapter}（L{line_of(md, SCORING_TEXT[key])}）"
+
+    def line(key: str, chapter: str) -> str:
+        return f"L{line_of(md, SCORING_TEXT[key])}"
+
+    a = work / "analysis"
+    (a / "structure.md").write_text(
+        "# 结构事实（structure）\n\n| 字段 | 值 | 出处 |\n|---|---|---|\n"
+        f"| 项目名称 | {PROJECT} | 招标文件.docx 第一章（L{line_of(md, '项目名称：')}） |\n"
+        f"| 招标编号 | {CODE} | 招标文件.docx 第一章（L{line_of(md, '招标编号：')}） |\n"
+        f"| 采购人 | {BUYER} | 招标文件.docx 第一章（L{line_of(md, '采购人：')}） |\n"
+        f"| 工期 | 合同签订之日起 90 日历天 | 招标文件.docx 第二章（L{line_of(md, '交付工期：')}） |\n"
+        f"| 最高限价 | 2000000 元 | {src('限价', '第五章')} |\n"
+        f"| 响应有效期 | 90 天 | {src('有效期', '第五章')} |" + _COVERAGE, encoding="utf-8")
+    (a / "requirements-business.md").write_text(
+        "# 商务技术要求清单（requirements-business）\n\n"
+        "| 需求（原文 verbatim 片段） | 出处（章/节/附件编号） |\n|---|---|\n"
+        f"| 交付工期：自合同签订之日起 90 日历天内完成全部交付并通过验收 | 招标文件.docx 第二章"
+        f"（L{line_of(md, '交付工期：')}） |\n"
+        f"| {SCORING_TEXT['准确率']} | {src('准确率', '第三章')} |" + _COVERAGE, encoding="utf-8")
+    compose = src("组成", "第七章")
+    (a / "requirements-format.md").write_text(
+        "# 格式要求（requirements-format）\n\n> 来源文件：`招标文件.docx`。下表「同文件」即指该文件。\n\n"
+        "## 一、投标文件结构要求\n\n" + SCORING_TEXT["组成"] + "\n\n"
+        "## 二、必须有的章节（mandatory chapters）\n\n"
+        "| 序号 | 章节名称 | 归属(bidPart) | 原文出处线索 |\n|---|---|---|---|\n"
+        f"| MAND-01 | 报价一览表 | pricing | {compose} |\n"
+        f"| MAND-02 | 响应函 | pricing | 同文件（{line('组成', '')}） |\n"
+        f"| MAND-03 | 偏离表 | technical | 同文件（{line('组成', '')}） |\n"
+        f"| MAND-04 | 营业执照复印件 | qualification | 同文件（{line('组成', '')}） |\n"
+        f"| MAND-05 | 评分索引表 | technical | 同文件（L{ranges['评分'][0]}-L{ranges['评分'][1]}） |\n\n"
+        "## 三、招标方给出的章节示例 / 模板（templates）\n\n"
+        "| 序号 | 模板名称 | 归属(bidPart) | 对应必须章节 | 原文出处线索 |\n"
+        "|---|---|---|---|---|\n"
+        f"| TPL-01 | 其他资信资料（单位概况表） | technical | 0 | 同文件（L{ranges['资信'][0]}-L{ranges['资信'][1]}） |\n"
+        f"| TPL-02 | 评分索引表 | technical | 5 | 同文件（L{ranges['评分'][0]}-L{ranges['评分'][1]}） |\n"
+        f"| TPL-03 | 授权委托书 | technical | 0 | 同文件（L{ranges['授权'][0]}-L{ranges['授权'][1]}） |\n\n"
+        "## 四、明文排版要求\n\n【正文】\n"
+        "| 项目 | 取值 | 依据 | 确定/疑似 |\n|---|---|---|---|\n"
+        "| 正文字体 | 中文仿宋、西文 Times New Roman | 招标文件.docx 第七章 排版要求行 | 确定 |\n\n"
+        "【标题】\n"
+        "| 项目 | 取值 | 依据 | 确定/疑似 |\n|---|---|---|---|\n"
+        "| 标题一级 | 中文黑体、西文 Times New Roman｜小二（18 磅） | 招标文件.docx 第七章 排版要求行 | 确定 |"
+        + _COVERAGE, encoding="utf-8")
+    (a / "evaluation.md").write_text(
+        "# 评分办法（evaluation）\n\n"
+        "| 评分项 | 分值 | 落点形态 | 评分要点 | 要点拆分 | 满分档 | 出处 |\n|---|---|---|---|---|---|---|\n"
+        + "".join(f"| {item} | {score} | {carrier} | {points} | {split} | {band} | {src(key, ch)} |\n"
+                  for item, score, carrier, points, split, band, key, ch in SCORING_TABLE)
+        + _COVERAGE, encoding="utf-8")
+    (a / "disqualification.md").write_text(
+        "# 废标风险全扫（disqualification）\n\n"
+        "| 条款摘要 | 触发条件 | 后果 | 出处 | 自检项 | 核对方式 |\n|---|---|---|---|---|---|\n"
+        + "".join(f"| {text} | {trig} | {cons} | {src(key, '第五章')} | {check} | {mode} |\n"
+                  for text, trig, cons, key, check, mode in SCORING_DQ)
+        + "\ncoverage 声明逐词列出实际使用的词：无效、否决、拒收、不予接收、取消。\n"
+        + _COVERAGE, encoding="utf-8")
+    (a / "clarifications.md").write_text("# 澄清清单（clarifications）\n\n（无待澄清项）\n",
+                                         encoding="utf-8")
+    s = {"base": base, "work": work, "tender": tender, "parse": parse_dir(work, tender),
+         "ranges": ranges}
+    if stage == "post_g2":
+        write_decisions(work, gates=("G1", "G2"))
+        return s
+    write_scoring_outline(work)
+    write_scoring_guide(work, ranges)
+    write_promises(work)
+    write_decisions(work)
+    return s
+
+
+def write_scoring_outline(work: Path) -> Path:
+    """评分驱动形态的目录树（G3 产物）：三层，来源标注把评分项与废标条款挂到承接节点上。"""
+    kind = {n.strip(): "正文编写" for n in SCORING_TREE}
+    for n in ("目录", "评分索引表", "报价一览表", "响应函", "偏离表", "营业执照复印件",
+              "企业资质证书", "其他资信资料", "授权委托书"):
+        kind[n] = "模板或附件填充"
+    why = {"封面": ("投标文件惯例封面", ""), "目录": ("目录页（合册机械生成，不写节文件）", ""),
+           "数据安全保障方案": ("响应项", "SCORE-02"), "售后服务方案": ("响应项", "SCORE-03")}
+    text = ["# 响应文件：投标文件", "", "## 目录"]
+    text += [" " * (len(n) - len(n.lstrip())) + f"- {n.strip()}" for n in SCORING_TREE]   # 2 空格一层
+    text += ["", "## 来源标注"]
+    text += [f"- {n.strip()} :: {tag}" for n, tag in SCORING_TAGS.items()]
+    text += ["", "## 目录说明"]
+    for n in SCORING_TREE:
+        name = n.strip()
+        reason, origin = why.get(name, ("响应项", SCORING_TAGS.get(name, "—").split(", ")[0]))
+        brief = {"封面": "项目名/投标人/日期", "目录": "每册章节清单页"}.get(name, name)
+        text.append(f"- {name} :: 交付形态={kind[name]} | 归位理由={reason} | 理由来源={origin} | 概述={brief}")
+    p = work / "outline" / "tender-response-docs.md"
+    p.write_text("\n".join(text) + "\n", encoding="utf-8")
+    return p
+
+
+def write_scoring_guide(work: Path, ranges: dict) -> Path:
+    """评分驱动形态的写作指引（G4 产物）：每个要点一节；两个证据节是没料的壳（缺口列带【缺】）。"""
+    rows = [
+        ("封面", "推理撰写", "—", "—", "—", "排版页：项目名/投标人/日期；投标人值走承诺清单"),
+        ("目录", "—", "—", "—", "—", "目录页：合册机械生成，不建节"),
+        ("评分索引表", "格式跟随", "MAND-05, TPL-02",
+         f"招标文件.docx L{ranges['评分'][0]}-L{ranges['评分'][1]}", "—", "页码待整本生成后回填"),
+        ("报价一览表", "推理撰写", "MAND-01, SCORE-01", "—", "表:分项报价表", "磋商总价按承诺清单「投标报价」填"),
+        ("响应函", "推理撰写", "MAND-02", "—", "—", "有效期按登记表「响应有效期」写"),
+        ("偏离表", "推理撰写", "MAND-03", "—", "表:偏离表", "逐条响应采购需求，偏离列写「无偏离」"),
+        ("营业执照复印件", "—", "MAND-04", "—", "—", "物理附件：【缺：营业执照复印件扫描件】加盖公章，待用户提供"),
+        ("数据加密处理", "推理撰写", "SCORE-02", "—", "—", "—"),
+        ("身份鉴别与访问控制", "推理撰写", "SCORE-02", "—", "—", "—"),
+        ("报文数据完整性保护", "推理撰写", "SCORE-02", "—", "—", "—"),
+        ("服务响应时效", "推理撰写", "SCORE-03", "—", "—", "—"),
+        ("现场支持安排", "推理撰写", "SCORE-03", "—", "—", "—"),
+        ("企业资质证书", "—", "SCORE-04", "—", "—", "物理附件：【缺：ISO27001、ISO9001 证书扫描件】加盖公章，待用户提供"),
+        ("其他资信资料", "格式跟随", "TPL-01",
+         f"招标文件.docx L{ranges['资信'][0]}-L{ranges['资信'][1]}", "—", "—"),
+        ("授权委托书", "格式跟随", "TPL-03",
+         f"招标文件.docx L{ranges['授权'][0]}-L{ranges['授权'][1]}", "—", "—"),
+    ]
+    p = work / "body" / "写作指引.md"
+    p.write_text("| 节 | 模式 | 依据 | 素材 | 图示 | 缺口/备注 |\n|---|---|---|---|---|---|\n"
+                 + "".join("| " + " | ".join(r) + " |\n" for r in rows), encoding="utf-8")
+    return p
+
+
+# 评分驱动形态各节的正文（节名 → blocks；None=没有节文件的容器章）。两个证据节是壳节：
+# 贴入位行在、批注挂行上（section-writing「全无命中→建壳节」的形态）。售后两节刻意写薄——
+# 每分字数远低于数据安全方案（篇幅提示要能点名它）
+SCORING_BODIES = {
+    "报价一览表": lambda: [
+        {"text": f"项目名称：{PROJECT}"},
+        {"text": f"投标人：{VENDOR}"},
+        {"text": "磋商总价：1980000 元（含税），大写：壹佰玖拾捌万元整。"},
+        {"type": "table", "caption": "分项报价表", "header": ["序号", "标的名称", "数量", "单价（元）", "合价（元）"],
+         "rows": [["1", "数据标注服务", "3", "660000", "1980000"],
+                  ["合计", "", "", "", "1980000"]]}],
+    "响应函": lambda: [
+        {"text": f"致：{BUYER}"},
+        {"text": f"投标人：{VENDOR}"},
+        {"text": f"项目名称：{PROJECT}（{CODE}）"},
+        {"text": "投标人自愿按照招标文件的全部要求参加投标，响应文件有效期自提交截止之日起 90 天。"},
+        {"text": "本项目工期为合同签订之日起 90 日历天，投标人承诺按期完成全部交付并通过验收。"}],
+    "偏离表": lambda: [
+        {"type": "table", "caption": "偏离表",
+         "header": ["序号", "采购文件要求", "响应内容", "是否偏离（提供说明）"],
+         "rows": [["1", "交付工期：自合同签订之日起 90 日历天内完成全部交付并通过验收",
+                   "合同签订之日起 90 日历天完成全部交付并通过验收", "无偏离"],
+                  ["2", SCORING_TEXT["准确率"], "数据标注准确率不低于 98%", "无偏离"]]}],
+    "营业执照复印件": lambda: [{"text": "（此处贴入：营业执照复印件，加盖公章）"}],
+    "数据加密处理": lambda: [
+        {"text": "数据在采集、传输、存储三个环节分别加密。采集端对标注对象先做脱敏，去掉与标注无关的"
+                 "身份字段；传输通道启用双向证书校验，密钥由平台统一分发、按项目隔离，每季度轮换一次。"},
+        {"text": "标注平台落库的数据采用列级加密，密钥与数据分库存放，运维人员默认看不到明文。项目组"
+                 "指定一名数据安全负责人，负责密钥台账与权限审批，每次解密操作都留有日志，日志保存不少于三年。"}],
+    "身份鉴别与访问控制": lambda: [
+        {"text": "标注人员一律实名账号登录，首次登录绑定手机号并启用动态口令。角色分为标注员、质检员、"
+                 "项目管理员三类，按最小权限原则授权：标注员只能看到自己名下的任务包，质检员可以查看待检任务，"
+                 "管理员负责账号与权限审批，不参与标注与质检。"},
+        {"text": "人员离场或转岗时，管理员在当日内回收权限并登记台账。系统每半年做一次权限复核，清理长期"
+                 "未登录账号与重复授权。"}],
+    "报文数据完整性保护": lambda: [
+        {"text": "数据接口报文采用带校验的传输方式：发送方对报文正文计算摘要并附在报文头，接收方收到后"
+                 "重新计算，摘要不一致的报文直接拒收并记录，由发送方重发。"},
+        {"text": "批量数据交接时另生成文件级校验清单，交接双方各留一份，任一文件摘要对不上就整批退回。"
+                 "校验失败的记录保留原始报文，供事后定位是传输环节还是数据源的问题。"}],
+    "服务响应时效": lambda: [
+        {"text": "投标人提供 7×24 小时服务热线，接到故障报告后 30 分钟内响应，2 小时内给出处理方案。"}],
+    "现场支持安排": lambda: [
+        {"text": "项目团队共 12 人，其中 2 人常驻采购人现场，负责日常沟通与问题跟踪。"}],
+    "企业资质证书": lambda: [{"text": "（此处贴入：ISO27001、ISO9001 认证证书复印件，加盖公章）"}],
+}
+SCORING_COMMENTS = {  # 壳节的待补批注（挂在贴入位行上）
+    "营业执照复印件": "待补：营业执照复印件扫描件——请用户提供原件图片，贴入后销号",
+    "企业资质证书": "待补：ISO27001、ISO9001 证书扫描件——请用户提供原件图片，贴入后销号",
+}
+SCORING_COPIES = ("评分索引表", "其他资信资料", "授权委托书")   # 格式件节：copy-from 原件
+
+
+LICENSE = "营业执照复印件"
+
+
+def build_scoring_sections(base: Path, s: dict, skip: tuple = (), over: dict | None = None,
+                           fill_index: bool = True, license_filled: bool = False) -> dict:
+    """按评分驱动形态的目录建出全部节文件（节名 → 路径）。skip 不建的节、over 替换正文的节
+    （{节名: blocks}）；fill_index=False 时评分索引表只拷原件不填（chain_smoke C25 的起始态）。
+    壳节带批注、格式件节走 copy-from——与模型照文档做出来的形态一致。缺省营业执照复印件是
+    没料的壳（递交前自检的红灯场景，评测 D08）；license_filled=True 时贴入一张图、删掉贴入位
+    行、指引缺口列改成已贴图（干净态）。"""
+    work, tender, parse, ranges = s["work"], s["tender"], s["parse"], s["ranges"]
+    if not (work / "review" / ".progress-opened").is_file():
+        open_panel(work)
+    body = work / "body"
+    out: dict[str, Path] = {}
+    bodies = {k: v() for k, v in SCORING_BODIES.items()}
+    bodies.update(over or {})
+
+    def step(*a) -> None:
+        code, outp = _tk(base, *a)
+        assert code == 0, f"建节 {a[0]} 失败：{outp[:400]}"
+
+    for name in SCORING_TREE:
+        name = name.strip()
+        if name in skip or name in ("目录", "数据安全保障方案", "售后服务方案") or name in out:
+            continue
+        sec = body / f"{name}.docx"
+        if name in SCORING_COPIES:
+            key = {"评分索引表": "评分", "其他资信资料": "资信", "授权委托书": "授权"}[name]
+            step("create", sec, "--title", name)
+            step("copy-from", tender, sec, "--lines", f"L{ranges[key][0]}-L{ranges[key][1]}", "--parse", parse)
+        elif name == "封面":
+            step("create", sec, "--title", name, "--body",
+                 _body_file(base, "sc-cover", [{"text": PROJECT, "style": "cover-title"},
+                                               {"text": f"投标人：{VENDOR}", "style": "cover-sub"}]))
+        else:
+            step("create", sec, "--title", name, "--body", _body_file(base, f"sc-{len(out)}", bodies[name]))
+            if name in SCORING_COMMENTS:
+                step("comment", sec, "--para", "P2", "--text", SCORING_COMMENTS[name])
+        out[name] = sec
+    if fill_index and "评分索引表" in out:
+        fills = [("T1R2C2", "数据安全保障方案"), ("T1R2C3", "3"), ("T1R3C2", "售后服务方案"),
+                 ("T1R3C3", "5"), ("T1R4C2", "企业资质"), ("T1R4C3", "7"), ("T1R5C2", "价格分"),
+                 ("T1R5C3", "9")]
+        for cell, val in fills:
+            step("revise", out["评分索引表"], "--cell", cell, "--text", val)
+    if license_filled and LICENSE in out:
+        png = base / "license.png"
+        _make_cert_png(png)
+        step("image", out[LICENSE], "--img", png)
+        step("revise", out[LICENSE], "--para", "P2", "--mode", "delete")   # 贴入位行连同批注一起删
+        guide = work / "body" / "写作指引.md"
+        lines = guide.read_text(encoding="utf-8").splitlines()
+        lines = [f"| {LICENSE} | — | MAND-04 | — | — | 物理附件：【资料】营业执照复印件"
+                 f"（用户提供的图片 license.png），已贴图 |" if ln.startswith(f"| {LICENSE} |") else ln
+                 for ln in lines]
+        guide.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out

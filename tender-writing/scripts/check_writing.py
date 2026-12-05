@@ -34,6 +34,7 @@ import os
 import re
 import sys
 import time
+import zipfile
 from collections import Counter
 from pathlib import Path
 
@@ -64,9 +65,9 @@ def _sibling_scripts(name: str) -> Path:
 _DOCX_SCRIPTS = _sibling_scripts("tender-docx")
 sys.path.append(str(_DOCX_SCRIPTS))
 from docx_toolkit import (  # noqa: E402
-    _work_docx, allow_format_set, build_tree, cell_text_full, format_fidelity, format_findings,
-    guard_dump_path, inspect_docx, inspect_files, iter_blocks, para_text_full, parse_outline,
-    require_docx, sanitize_name,
+    _LOWER_RE, _cn_amount, _num, _work_docx, allow_format_set, build_tree, cell_text_full,
+    ff_outline_tpl, ff_tpl_registry, format_fidelity, format_findings, guard_dump_path, inspect_docx,
+    inspect_files, iter_blocks, para_text_full, parse_outline, require_docx, sanitize_name,
 )
 
 # python-docx 惰性加载：顶层 import 会让未装依赖的环境（沙箱评测、纯净解释器）
@@ -114,8 +115,20 @@ AI_FLAVOR = re.compile(
 PROMISE_SNAPSHOT = "关键事实与承诺.snapshot.json"
 
 # ---- 登记表与目录标注共用常量（原 build_review / apply_review 定义，1.8.0 下沉）----
-ID_RE = re.compile(r"^(MAND|TPL|REQ|SCORE)-\d{1,3}$", re.I)
+ID_RE = re.compile(r"^(MAND|TPL|REQ|SCORE|DQ)-\d{1,3}$", re.I)
 LNUM_RE = re.compile(r"L(\d+)")
+# 评分登记表的「落点形态」（analysis-lite §4）：这个评分项在目录里用什么承载——方案章=写方案、
+# 按要点开节；响应表=偏离表/逐条响应表；证据件=证书业绩等复印件；报价表=价格分的承载；
+# 不设落点=成交规则等说明行，目录里不要求落点。旧登记表没有这一列时，落点对账整段不跑
+SCORE_CARRIERS = ("方案章", "响应表", "证据件", "报价表", "不设落点")
+# 废标条款的「自检项」与「核对方式」（analysis-lite §5）：自检项决定递交前自检跑哪个检查器
+# （「—」=没有机械核对）；自动=脚本在节文件上核，文件内人工/递交动作=进收尾的人工核对
+# 清单，无关=履约、现场行为这类与标书正文无关的条款
+SELF_CHECKS = ("响应有效期", "报价上限", "负偏离", "报价表空格", "必交件齐全", "—")
+DQ_MODES = ("自动", "文件内人工", "递交动作", "无关")
+# 评分要点里的枚举形态（「包括但不限于 A、B、C」「①②③」「1. 2. 3.」）——方案章评分类
+# 见到枚举而要点拆分为空时提醒（提醒不是门：有的枚举是分档描述不是要点）
+_SCORE_ENUM = re.compile(r"包括但不限于|[①-⑳]|(?:^|[、；;，,]\s*)(?:[1-9]|1[0-9])[、.．)）]")
 ANALYSIS_FILES = ("structure.md", "requirements-format.md", "requirements-business.md",
                   "evaluation.md", "disqualification.md")
 # 出处单元格里的独立文件名形态（「招标文件.docx L…」「xx.docx（L…）」）
@@ -318,13 +331,16 @@ def _split_tables(rows: list[list[str]], header_kw: list[str]) -> list[dict]:
         joined = "".join(r)
         is_sep = all(re.fullmatch(r":?-{2,}:?", c.strip()) for c in r if c.strip())
         has_src = any("出处" in c or "线索" in c for c in r)
+        # 明文排版要求的规格表（「项目|取值|依据|确定/疑似」）紧跟在模板表后面、表头不带
+        # 「出处」——不关表就被吞成 TPL-05 起的幻影行（出处列为空、来源对账多出一串）
+        spec_hdr = {"项目", "取值"} <= {c.strip() for c in r}
         if any(k in c for c in r for k in header_kw) and has_src:
             cur = {"header": [c.strip() for c in r], "rows": []}
             tables.append(cur)
         elif is_sep:
             continue
-        elif cur is not None and has_src and (
-                "序号" in joined or len(r) != len(cur["header"])):
+        elif cur is not None and (spec_hdr or (has_src and (
+                "序号" in joined or len(r) != len(cur["header"])))):
             # 另一张登记表的表头（「序号」式，或如「▲条款|内容要点|出处」无序号
             # 式——列数与当前表不符即关表，防其表头与数据被吞进当前表错列校验）
             cur = None
@@ -333,8 +349,44 @@ def _split_tables(rows: list[list[str]], header_kw: list[str]) -> list[dict]:
     return tables
 
 
+def _dq_registry(work: Path) -> dict[str, dict]:
+    """废标清单（新形态：表头含「核对方式」）→ DQ-xx 条目，行序即编号。触发条件与后果
+    一并带上——自检报红灯时把后果原文写进报错。旧四列清单不产出编号：那是一张给人读的
+    清单，落点对账与递交前自检都不介入，老工作区的输出不变。"""
+    out: dict[str, dict] = {}
+    path = Path(work) / "analysis" / "disqualification.md"
+    if not path.is_file():
+        return out
+    for t in _split_tables(table_rows(_read(path)), ["条款摘要"]):
+        header = t["header"]
+        ci_mode = _hdr_col(header, "核对方式")
+        if ci_mode is None:
+            continue
+        ci_text = _hdr_col(header, "条款摘要") or 0
+        ci_trig, ci_cons = _hdr_col(header, "触发"), _hdr_col(header, "后果")
+        ci_check, si = _hdr_col(header, "自检项"), _hdr_col(header, "出处")
+        last_file = ""
+        for n, r in enumerate(t["rows"], 1):
+            r = (r + [""] * len(header))[:len(header)]
+
+            def cell(i: int | None) -> str:
+                return r[i].strip() if i is not None and i < len(r) else ""
+
+            shown, fname, line = _resolve_source(cell(si), last_file)
+            if fname:
+                last_file = fname
+            out[f"DQ-{n:02d}"] = {"type": "DQ", "text": cell(ci_text), "source": shown,
+                                  "file": fname or None, "line": line,
+                                  "trigger": cell(ci_trig), "consequence": cell(ci_cons),
+                                  "mode": cell(ci_mode), "selfcheck": cell(ci_check)}
+    return out
+
+
 def _registry_payload(work: Path) -> tuple[dict, list[dict]]:
-    """登记表：编号=清单行序（outline-annotation 约定）。"""
+    """登记表：编号=清单行序（outline-annotation 约定）。
+
+    评分登记表带「落点形态／要点拆分／满分档」列时，条目多出 carrier／split／band
+    （scores 行同步带出）；没有这几列=旧形态，条目字段与改前逐字相同。"""
     registry: dict[str, dict] = {}
     scores: list[dict] = []
     specs = [  # (文件, 表头须含, ID 前缀, 内容列名, 出处列名候选, 分值列名)
@@ -351,6 +403,9 @@ def _registry_payload(work: Path) -> tuple[dict, list[dict]]:
         for t in tables:
             header = t["header"]
             last_file = ""
+            # 评分登记表的新列按表头关键词取（没有这几列就不往条目里加字段）
+            extra = ({"carrier": _hdr_col(header, "落点"), "split": _hdr_col(header, "拆分"),
+                      "band": _hdr_col(header, "满分档")} if score_col else {})
             for n, r in enumerate(t["rows"], 1):
                 r = (r + [""] * len(header))[:len(header)]
                 cid = f"{prefix}-{n:02d}"
@@ -367,11 +422,20 @@ def _registry_payload(work: Path) -> tuple[dict, list[dict]]:
                     sci = next((i for i, c in enumerate(header) if score_col in c), None)
                     if sci is not None and sci < len(r):
                         entry["score"] = r[sci]
-                    scores.append({"id": cid, "item": text,
-                                   "score": entry.get("score", ""),
-                                   "points": next((r[i] for i, c in enumerate(header)
-                                                   if "评分要点" in c and i < len(r)), "")})
+                    row = {"id": cid, "item": text, "score": entry.get("score", ""),
+                           "points": next((r[i] for i, c in enumerate(header)
+                                           if "评分要点" in c and i < len(r)), "")}
+                    if extra["carrier"] is not None:
+                        entry["carrier"] = r[extra["carrier"]].strip()
+                        entry["points"] = row["points"]   # 派发批次展开评分依据用（旧形态不带）
+                    if extra["split"] is not None:
+                        entry["split"] = _split_phrases(r[extra["split"]])
+                    if extra["band"] is not None:
+                        entry["band"] = r[extra["band"]].strip()
+                    row.update({k: entry[k] for k in ("carrier", "split", "band") if k in entry})
+                    scores.append(row)
                 registry[cid] = entry
+    registry.update(_dq_registry(work))
     return registry, scores
 
 
@@ -397,8 +461,32 @@ def _parse_annotations(lines: list[str]) -> dict[int, dict]:
 
 def _norm_id(s: str) -> str:
     """来源 ID 归一：MAND-1 / mand-01 → MAND-01（对账两侧同规）。"""
-    m = re.match(r"^(MAND|TPL|REQ|SCORE)-0*(\d{1,3})$", s.strip(), re.I)
+    m = re.match(r"^(MAND|TPL|REQ|SCORE|DQ)-0*(\d{1,3})$", s.strip(), re.I)
     return f"{m.group(1).upper()}-{int(m.group(2)):02d}" if m else s.strip().upper()
+
+
+def _hdr_col(header: list[str], kw: str) -> int | None:
+    """表头里第一个含 kw 的列下标（取列口径与登记表一致：关键词包含、先到先得）。"""
+    return next((i for i, c in enumerate(header) if kw in c), None)
+
+
+def _split_phrases(cell: str) -> list[str]:
+    """「要点拆分」格 → 原文词组列表（全角「｜」分隔；词组自身可含顿号）。"""
+    return [p.strip() for p in (cell or "").split("｜") if p.strip() and p.strip() != "—"]
+
+
+def _structure_rows(work: Path) -> dict[str, str]:
+    """structure.md「字段｜值｜出处」→ {字段: 值}（同名字段先到先得）。递交前自检的参数
+    （最高限价、响应有效期）从这里取——登记表是唯一事实源，取不到就按读不出报。"""
+    p = Path(work) / "analysis" / "structure.md"
+    out: dict[str, str] = {}
+    if p.is_file():
+        for r in table_rows(_read(p)):
+            r = (r + ["", ""])[:2]
+            k = r[0].strip()
+            if k and k not in ("字段", "项目", "条目"):
+                out.setdefault(k, r[1].strip())
+    return out
 
 
 # ---------------------------------------------------------------- --analysis
@@ -534,6 +622,65 @@ _ANALYSIS_TABLE_SPECS = [
 ]
 
 
+def _check_score_table(ti: int, header: list[str], rows: list[list[str]],
+                       issues: list[str], warnings: list[str]) -> None:
+    """评分登记表新列的校验（旧四列表没有这些列，整段不跑）：要点拆分的每个词组、满分档
+    描述都必须是同行「评分要点」的原文——评标人手里拿的是评分表原文，目录标题按这些词组
+    对，转述过就对不上。落点形态须在枚举内。"""
+    ci_c, ci_p = _hdr_col(header, "落点"), _hdr_col(header, "评分要点")
+    ci_s, ci_b = _hdr_col(header, "拆分"), _hdr_col(header, "满分档")
+    ci_name = _hdr_col(header, "评分项")
+    if ci_c is None and ci_s is None and ci_b is None:
+        return
+    for ri, r in enumerate(rows, 1):
+        r = (r + [""] * len(header))[:len(header)]
+        where = f"analysis/evaluation.md 表{ti}行{ri}"
+        item = r[ci_name].strip()[:24] if ci_name is not None else r[0].strip()[:24]
+        points = norm(r[ci_p]) if ci_p is not None else ""
+        carrier = r[ci_c].strip() if ci_c is not None else ""
+        if carrier and carrier not in SCORE_CARRIERS:
+            issues.append(f"{where} 落点形态「{carrier}」不在枚举内（{'／'.join(SCORE_CARRIERS)}）")
+        if ci_s is not None:
+            for ph in _split_phrases(r[ci_s]):
+                if norm(ph) not in points:
+                    issues.append(f"{where} 要点拆分「{ph}」不是评分要点的原文——照抄「评分要点」"
+                                  f"格里的原词组（全角「｜」分隔）")
+            raw = r[ci_s].strip()
+            if (not raw and carrier == "方案章" and ci_p is not None and _SCORE_ENUM.search(r[ci_p])):
+                warnings.append(f"{where} 评分项「{item}」的评分要点里有枚举出来的要点，「要点拆分」"
+                                f"却是空的——逐个要点拆开（原文词组），目录才能逐要点开节；"
+                                f"枚举的是分档不是要点的，在拆分格写「—」")
+        if ci_b is not None and r[ci_b].strip() not in ("", "—") and norm(r[ci_b]) not in points:
+            issues.append(f"{where} 满分档「{r[ci_b].strip()[:24]}」不是评分要点的原文——照抄最高档那一句")
+
+
+def _check_dq_table(ti: int, header: list[str], rows: list[list[str]],
+                    structure: dict[str, str], issues: list[str]) -> None:
+    """废标清单新列的校验（旧四列清单没有「核对方式」列，整段不跑）：两个枚举；自检项
+    不是「—」的条款由脚本自动核；机械核对要的参数（最高限价、响应有效期）须在 structure.md。"""
+    ci_mode, ci_check = _hdr_col(header, "核对方式"), _hdr_col(header, "自检项")
+    if ci_mode is None:
+        return
+    ci_text = _hdr_col(header, "条款摘要") or 0
+    need_key = _PARAM_HAS
+    for ri, r in enumerate(rows, 1):
+        r = (r + [""] * len(header))[:len(header)]
+        where = f"analysis/disqualification.md 表{ti}行{ri}（DQ-{ri:02d}「{r[ci_text].strip()[:16]}」）"
+        mode = r[ci_mode].strip()
+        check = r[ci_check].strip() if ci_check is not None else ""
+        if mode not in DQ_MODES:
+            issues.append(f"{where} 核对方式「{mode}」不在枚举内（{'／'.join(DQ_MODES)}）")
+        if check and check not in SELF_CHECKS:
+            issues.append(f"{where} 自检项「{check}」不在枚举内（{'／'.join(SELF_CHECKS)}）")
+        if check not in ("", "—") and mode != "自动":
+            issues.append(f"{where} 自检项不是「—」时核对方式必须是「自动」——脚本按自检项在节文件"
+                          f"上核；核不了的，自检项写「—」、核对方式改「文件内人工」")
+        key = need_key.get(check)
+        if key and not _structure_value(structure, key):
+            issues.append(f"{where} 自检项「{check}」要的参数在 structure.md 里没有——补一行 "
+                          f"「| {key} | <原文取值> | <出处> |」，自检按它比")
+
+
 def check_analysis(work: Path) -> tuple[list[str], list[str]]:
     """分析登记表机器校验：五表存在性 + coverage 声明 + 出处引用三层。
     移植自客户端 validate_analysis（列形按本包六表契约适配）。"""
@@ -545,6 +692,7 @@ def check_analysis(work: Path) -> tuple[list[str], list[str]]:
     known, src_lines, src_note = _known_sources(work)
     if src_note:
         warnings.append(src_note)
+    structure = _structure_rows(work)
 
     present = sorted(p.name for p in adir.glob("*.md"))
     for f in ANALYSIS_FILES:
@@ -590,6 +738,10 @@ def check_analysis(work: Path) -> tuple[list[str], list[str]]:
                 for msg in _check_citation(cell, known, src_lines, table_anchor):
                     issues.append(f"analysis/{fname} 表{ti}行{ri} {msg}")
                 n_cited += 1
+            if fname == "evaluation.md":
+                _check_score_table(ti, header, t["rows"], issues, warnings)
+            elif fname == "disqualification.md":
+                _check_dq_table(ti, header, t["rows"], structure, issues)
 
     for f in ANALYSIS_FILES:
         path = adir / f
@@ -612,10 +764,148 @@ def check_analysis(work: Path) -> tuple[list[str], list[str]]:
 
 # ---------------------------------------------------------------- --outline
 
+def _outline_nodes(work: Path) -> list[dict]:
+    """目录树节点表（按册、按文件序）：{vol, text, depth, parent, children, src}。
+    src=该节点「来源标注」里的编号（归一后）；parent/children 供落点对账算子树。"""
+    path = Path(work) / "outline" / "tender-response-docs.md"
+    if not path.is_file():
+        return []
+    text = path.read_text(encoding="utf-8")
+    ann = _parse_annotations(text.split("\n"))
+    out: list[dict] = []
+    for vi, vol in enumerate(parse_outline(text)):
+        src = (ann.get(vi) or {}).get("src:", {})
+
+        def walk(ns: list[dict], parent: dict | None, depth: int) -> None:
+            for n in ns:
+                ids = {_norm_id(tok) for tok in re.split(r"[,，、]", src.get(n["text"], ""))
+                       if tok.strip() and ID_RE.match(tok.strip())}
+                node = {"vol": vol["name"], "text": n["text"], "depth": depth,
+                        "parent": parent, "children": [], "src": ids}
+                out.append(node)
+                if parent is not None:
+                    parent["children"].append(node)
+                walk(n["children"], node, depth + 1)
+
+        walk(build_tree(vol["nodes"]), None, 1)
+    return out
+
+
+def _subtree(node: dict) -> list[dict]:
+    """节点及其全部后代。"""
+    return [node] + [d for c in node["children"] for d in _subtree(c)]
+
+
+def _foreign_ancestor(node: dict, cid: str) -> dict | None:
+    """往上找挂了别的评分项编号的祖先——要点节被挪到别的评分项章下时返回那一章。"""
+    p = node["parent"]
+    while p is not None:
+        if any(s != cid and s.startswith("SCORE-") for s in p["src"]):
+            return p
+        p = p["parent"]
+    return None
+
+
+def _near(phrase: str, title: str, ratio: float = 0.6) -> bool:
+    """措辞近似（只用来指路，不用来放行）：最长公共子串／较短一方的长度 ≥ ratio（章内指路 0.6、
+    别处找 misplaced 节 0.75，都是经验值），且短的一方不少于 4 字——「身份访问控制」对
+    「身份认证与访问控制」算近；「质量保障措施」对「安全保障措施」（只共一个后缀，是另一个
+    评分项的章）在 0.75 这档不算近。"""
+    if min(len(phrase), len(title)) < 4:
+        return False
+    best = 0
+    for i in range(len(phrase)):
+        for j in range(len(title)):
+            k = 0
+            while i + k < len(phrase) and j + k < len(title) and phrase[i + k] == title[j + k]:
+                k += 1
+            best = max(best, k)
+    return best >= ratio * min(len(phrase), len(title))
+
+
+def _under_any(node: dict, roots: list[dict]) -> bool:
+    """node 是否落在 roots 里某个节点的子树内（按身份比——节点经 parent/children 互相引用，
+    按字典相等会递归到爆栈）。"""
+    return any(node is d for r in roots for d in _subtree(r))
+
+
+def _landing_issues(work: Path, registry: dict) -> list[str]:
+    """评分项与废标条款的目录落点对账（登记表是新形态才跑；旧形态返回空、输出不变）。
+
+    评分项：落点形态不是「不设落点」的，必须有节点挂它的编号；方案章的每个要点词组还要在
+    「挂了它的节点的子树」里找到含原词的标题——评标人按评分表的原词找答案（用户 2026-12-04
+    定：明确响应全做在标题上，正文不点题）。真实回放坐实的两种丢分：要点写了但标题换了
+    说法（常州成品 25 个要点 2 个找不到原词）、要点挂到了别的评分项下面（培训实施方案）。
+    豁免只有一条路：删掉登记表里那个要点词组——不给绕过参数，免得为消检查硬挂来源。"""
+    issues: list[str] = []
+    nodes = _outline_nodes(work)
+    if not nodes:
+        return issues
+    for cid, e in sorted(registry.items()):
+        if e["type"] != "SCORE" or "carrier" not in e:
+            continue
+        carrier = e["carrier"]
+        if carrier not in SCORE_CARRIERS or carrier == "不设落点":
+            continue
+        landing = [n for n in nodes if cid in n["src"]]
+        if not landing:
+            hint = {"方案章": "加一章（章名用评分项原名），或把已有的章挂上",
+                    "响应表": "偏离表／逐条响应表那个节点挂上",
+                    "证据件": "放证据件的节挂上",
+                    "报价表": "报价表节点挂上"}.get(carrier, "把承接它的节点挂上")
+            issues.append(f"评分项 {cid}「{e['text']}」（{e.get('score') or '—'} 分，落点形态={carrier}）"
+                          f"在目录里没有落点——{hint} {cid}；确属不设章节的说明行，落点形态改「不设落点」")
+            continue
+        if carrier == "方案章":
+            # 章节点＝挂了本评分项、且不是嵌在别的评分项章下面的节点。要点节自己也挂评分项编号，
+            # 被挪到别的章下时它不算这一章的落点（真实回放：培训实施方案挂到了项目实施方案下）
+            stray = {id(n): _foreign_ancestor(n, cid) for n in landing}
+            chapters = [n for n in landing if stray[id(n)] is None]
+            if not chapters:
+                issues.append(f"评分项 {cid}「{e['text']}」（{e.get('score') or '—'} 分，落点形态=方案章）"
+                              f"的落点全挂在别的评分项章下（"
+                              f"{'、'.join(sorted({stray[id(n)]['text'] for n in landing}))}）"
+                              f"——把承接它的章挂上 {cid}")
+                continue
+            titles = [d["text"] for n in chapters for d in _subtree(n)]
+            for ph in e.get("split") or []:
+                if any(norm(ph) in norm(t) for t in titles):
+                    continue
+                # 这一章里有措辞近似的节（节名换了说法）：点名最接近的那个，指路「原词在前」
+                inside = sorted({t for t in titles if _near(norm(ph), norm(t))})
+                if inside:
+                    issues.append(f"评分项 {cid}「{e['text']}」的要点「{ph}」在这一章下没有含原词的标题"
+                                  f"（最接近的是「{inside[0]}」）——把节名改成原词在前：「{ph}（补充）」，"
+                                  f"或另加一节「{ph}」；确属评分要点里没有的词，删掉登记表「要点拆分」里的这一条")
+                    continue
+                # 要点节存在、只是挂错了章：点名它现在在哪，别让模型再加一节写出重复内容
+                cands = [n for n in nodes if _near(norm(ph), norm(n["text"]), 0.75)
+                         and not _under_any(n, chapters)]
+                # 只点最具体的那几个（它上面的章跟着近似时不重复列）
+                elsewhere = sorted({n["text"] for n in cands
+                                    if not any(d is not n and _under_any(d, [n]) for d in cands)})
+                if elsewhere:
+                    issues.append(f"评分项 {cid}「{e['text']}」的要点「{ph}」挂在了别的章下"
+                                  f"（{'、'.join(elsewhere[:3])}）——挪到「{e['text']}」这一章下；"
+                                  f"确属评分要点里没有的词，删掉登记表「要点拆分」里的这一条")
+                else:
+                    issues.append(f"评分项 {cid}「{e['text']}」的要点「{ph}」在目录里找不到含原词的标题——"
+                                  f"在「{e['text']}」这一章下加一节（节名「{ph}」或「{ph}（补充）」）；"
+                                  f"确属评分要点里没有的词，删掉登记表「要点拆分」里的这一条")
+    for cid, e in sorted(registry.items()):
+        if e["type"] != "DQ" or e.get("mode") not in ("自动", "文件内人工"):
+            continue
+        if not any(cid in n["src"] for n in nodes):
+            issues.append(f"废标条款 {cid}「{e['text'][:24]}」标了{e['mode']}核对，但目录里没有节点挂它——"
+                          f"把承接它的节挂上 {cid}（递交前自检按落点取数）")
+    return issues
+
+
 def check_outline(work: Path) -> tuple[list[str], list[str]]:
     """目录来源标注对账：悬空 ID=标注引用了登记表没有的编号（issue，多为行序
     漂移或拼写错）；未引用 ID=登记表有条目但目录从未承接（warning，须逐条处置
-    点名——移植自客户端 assemble_tender lineage_check）。"""
+    点名——移植自客户端 assemble_tender lineage_check）。登记表是新形态时另跑
+    落点对账（评分项与要点、文件内核对的废标条款——见 _landing_issues）。"""
     issues: list[str] = []
     warnings: list[str] = []
     outline_path = work / "outline" / "tender-response-docs.md"
@@ -633,7 +923,13 @@ def check_outline(work: Path) -> tuple[list[str], list[str]]:
                     referenced.add(_norm_id(tok))
     reg_ids = {cid.upper() for cid in registry}
     dangling = sorted(referenced - reg_ids)
-    unused = sorted(reg_ids - referenced)
+    issues += _landing_issues(work, registry)
+    # 未引用提示只管旧形态的评分行与 MAND/TPL/REQ：新形态的评分行与废标编号由落点对账
+    # 点名（递交动作、无关的废标条款本就不该有落点，不进「未引用」）
+    legacy = {cid.upper() for cid, e in registry.items()
+              if e["type"] in ("MAND", "TPL", "REQ")
+              or (e["type"] == "SCORE" and "carrier" not in e)}
+    unused = sorted(legacy - referenced)
     if dangling:
         issues.append(f"悬空来源ID（标注引用但登记表不存在，多为清单行序漂移或编号拼写"
                       f"错误）：{'、'.join(dangling)}——修正标注或登记表后重跑")
@@ -913,9 +1209,533 @@ def deviation_gaps(gdocs: dict, work: Path) -> list[str]:
                         f"——空响应在评标时按漏项处理，逐条补齐")
     if req_ids and n_rows < len(req_ids):
         warnings.append(f"偏离表仅 {n_rows} 行，REQ 登记表 {len(req_ids)} 条——差 "
-                        f"{len(req_ids) - n_rows} 条未逐条响应（对照 requirements-*.md 核商务与"
-                        f"格式条款是否漏进偏离表）")
+                f"{len(req_ids) - n_rows} 条未逐条响应（对照 requirements-*.md 核商务与"
+                f"格式条款是否漏进偏离表）")
     return warnings
+
+
+# ---------------------------------------------------------------- 评分线（篇幅／评分索引表）
+
+def _new_form_scores(registry: dict) -> list[tuple[str, dict]]:
+    """新形态的评分条目（登记表带「落点形态」列）——旧形态返回空，下游整段不跑、输出不变。"""
+    return [(cid, e) for cid, e in sorted(registry.items())
+            if e["type"] == "SCORE" and "carrier" in e]
+
+
+def _score_num(s: str | None) -> float | None:
+    """分值取数：只认纯数字或「30 分」；区间、公式、定性、通过制一律读不出（None）。"""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*分?\s*", s or "")
+    return float(m.group(1)) if m else None
+
+
+def _landing_sections(work: Path, nodes: list[dict], cid: str) -> list[Path]:
+    """评分项落点子树里的叶子对应的节文件（单册 body/<节>.docx，多册 body/<册名>/<节>.docx）。
+    章节点口径同落点对账：嵌在别的评分项章下面的节点不算。"""
+    chapters = [n for n in nodes if cid in n["src"] and _foreign_ancestor(n, cid) is None]
+    multi = len({n["vol"] for n in nodes}) > 1
+    out: list[Path] = []
+    for d in (d for c in chapters for d in _subtree(c) if not d["children"]):
+        p = work / "body" / (sanitize_name(d["vol"]) if multi else "") / f"{sanitize_name(d['text'])}.docx"
+        if p.is_file():
+            out.append(p)
+    return out
+
+
+def score_landing_hints(work: Path, registry: dict, texts: dict) -> list[str]:
+    """篇幅跟分值走（提示级）：方案章评分项按落点节文件汇总字数（段落加表格、合并格只算一次），
+    每分字数不到其他方案项中位数一半的点名。真实标定：之江同为 5 分的节 605–3,106 字；常州
+    售后服务方案 7 分 2,765 字，相邻 8–9 分项 7,130–11,861 字。评标按要点给分，薄了就是按
+    缺项扣。两个可比项时「中位数」就是另一项；节文件还没建的评分项不参与（漏写另有检查）。"""
+    nodes = _outline_nodes(work)
+    per: dict[str, tuple[float, int]] = {}
+    for cid, e in _new_form_scores(registry):
+        score = _score_num(e.get("score"))
+        if e.get("carrier") != "方案章" or not score or not nodes:
+            continue
+        files = [p for p in _landing_sections(work, nodes, cid) if p in texts]
+        if not files:
+            continue
+        chars = sum(len(norm(texts[p][0])) for p in files)
+        per[cid] = (chars / score, chars)
+    if len(per) < 2:
+        return []
+    out: list[str] = []
+    for cid, (pp, chars) in per.items():
+        others = sorted(v for k, (v, _c) in per.items() if k != cid)
+        mid = len(others) // 2
+        med = others[mid] if len(others) % 2 else (others[mid - 1] + others[mid]) / 2
+        if pp < med / 2:
+            e = registry[cid]
+            # 提示行会被模型转述进收尾汇报（D08 真跑转述过「SCORE-03，15 分」）——不带内部编号
+            out.append(f"评分项「{e['text']}」（{e.get('score') or '—'} 分）篇幅偏薄：合计 {chars} 字"
+                       f"（每分 {pp:.0f} 字），不到其他方案项每分中位数（{med:.0f} 字）的一半"
+                       f"——对照评分要点与满分档补齐措施细节，缺的资料用批注点名，不编造")
+    return out
+
+
+def evidence_hints(work: Path, registry: dict, gdocs: dict, texts: dict) -> list[str]:
+    """证据件评分项的落点节没有扫描件、节内批注写着缺料（提示级）：这是丢分不是废标——
+    真实回放里缺的证书节没有贴入位行，只有两段说明和一条「缺料」批注，不点名就随成品交付。"""
+    nodes = _outline_nodes(work)
+    out: list[str] = []
+    for cid, e in _new_form_scores(registry):
+        if e.get("carrier") != "证据件" or not nodes:
+            continue
+        lacking = []
+        for p in _landing_sections(work, nodes, cid):
+            if p not in gdocs:
+                continue
+            n_img = len(gdocs[p].element.body.findall(".//" + qn("a:blip")))
+            note = next((c for c in _comment_texts(p)
+                         if re.search(r"缺料|待补|尚未|未提供|没有|无材料|暂无", c)), "")
+            if not n_img and (note or "此处贴入" in texts.get(p, ("",))[0]):
+                lacking.append(f"「{p.stem}」")
+        if lacking:
+            out.append(f"评分项「{e['text']}」（证据件，{e.get('score') or '—'} 分）：{'、'.join(lacking)}"
+                       f"没有扫描件，节内批注写着缺料——这项分拿不到：有材料就贴，没有就向用户点名确认是否放弃")
+    return out
+
+
+def _item_core(name: str) -> str:
+    """评分项名的芯（去空白；去掉「技术分——」这类分组前缀与「（主观分）」「（10 分）」这类括注）——
+    评分索引表的行名写的是芯，登记表里的名字有时带着前缀。"""
+    s = norm(name)
+    s = re.sub(r"^[^—–-]{1,8}[—–-]+", "", s)
+    return re.sub(r"[（(][^（）()]{0,12}[）)]", "", s)
+
+
+def scoring_index_gaps(work: Path, gdocs: dict, registry: dict, nodes: list[dict]) -> list[str]:
+    """评分索引表逐项有行、有页码（提示级）：节文件名含「评分索引」「评审索引」才跑。招标要求
+    附索引表时评标人按它找每个评分项的响应位置——缺行按未响应处理，页码空等于没填。行匹配＝
+    评分项名（去空白）出现在该行页码列以外的单元格里；页码列认前两行里含「页码」的表头，
+    认不出就明说没查。坐标与 revise --cell 同一套（T表R行C列，列按网格数）。"""
+    idx = [p for p in sorted(gdocs) if "索引" in p.stem and ("评分" in p.stem or "评审" in p.stem)]
+    if not idx:
+        return []
+    names = {p.stem for p in idx}
+    scores = []
+    for cid, e in _new_form_scores(registry):
+        if e["carrier"] == "不设落点":
+            continue
+        # 落点就是索引表自己的行（「按评分表样式逐条列出证明材料所在页码」这类对索引表本身的要求）
+        # 不要求它在索引表里再占一行
+        if nodes and any(d["text"] in names for d in
+                         (x for c in [n for n in nodes if cid in n["src"] and _foreign_ancestor(n, cid) is None]
+                          for x in _subtree(c))):
+            continue
+        scores.append((cid, e))
+    if not scores:
+        return []
+    out: list[str] = []
+    for p in idx:
+        tables = [t for t in gdocs[p].tables if t.rows]
+        if not tables:
+            out.append(f"{p.stem} 节里没有表格——按 copy-from 拷招标原件后，照评分表逐项补行、填页码")
+            continue
+        found: dict[str, str] = {}                 # 评分项编号 → 页码为空的那一格（填了页码是空串）
+        other_blank: list[str] = []                # 非评分项行的空页码格
+        header_seen = False
+        for ti, t in enumerate(tables, 1):
+            hr, page_g = 0, None
+            for ri, row in enumerate(t.rows[:2], 1):
+                g = next((g for g, c in enumerate(row.cells) if "页码" in cell_text_full(c)), None)
+                if g is not None:
+                    hr, page_g = ri, g
+                    break
+            if page_g is None:
+                continue
+            header_seen = True
+            for ri, row in enumerate(t.rows, 1):
+                if ri <= hr:
+                    continue
+                cells = row.cells
+                page = cell_text_full(cells[page_g]).strip() if page_g < len(cells) else ""
+                body = norm("".join(cell_text_full(c) for g, c in enumerate(cells) if g != page_g))
+                hit = [cid for cid, e in scores if _item_core(e["text"]) in body]
+                if re.search(r"\d", page):
+                    for cid in hit:
+                        found[cid] = ""
+                    continue
+                coord = f"T{ti}R{ri}C{page_g + 1}"
+                for cid in hit:
+                    found.setdefault(cid, coord)
+                if not hit:
+                    other_blank.append(coord)
+        if not header_seen:
+            out.append(f"{p.stem} 里没找到带「页码」的表头——页码列认不出，索引表逐项有行有页码请人工核对")
+            continue
+        missing = [e["text"] for cid, e in scores if cid not in found]
+        if missing:
+            out.append(f"{p.stem} 缺 {len(missing)} 个评分项的行：{'、'.join(missing)}"
+                       f"——评标人按索引表找响应位置，缺行按未响应处理；照评分表逐项补行")
+        empty = [(cid, coord) for cid, coord in found.items() if coord]
+        if empty:
+            out.append(f"{p.stem} {len(empty)} 个评分项的页码为空："
+                       + "、".join(f"{registry[cid]['text']}（{coord}）" for cid, coord in empty)
+                       + "——整本生成后按目录实测页码回填（toc-pages --map 出标题→页码）")
+        if other_blank:
+            more = "…" if len(other_blank) > 8 else ""
+            out.append(f"{p.stem} 另有 {len(other_blank)} 行页码为空（{'、'.join(other_blank[:8])}{more}）"
+                       f"——索引表填满，不用的空行删掉")
+    return out
+
+
+# ---------------------------------------------------------------- 递交前自检（废标清单 → 核对表）
+
+# 响应有效期的两种写法：「有效期自提交截止之日起 90 天」「提交截止之日起 90 天内有效」
+_VALID_POST = re.compile(r"(?:有效期|有效期限)[^。；;\n]{0,40}?(\d{1,3})\s*(?:天|日)")
+_VALID_PRE = re.compile(r"(\d{1,3})\s*(?:天|日)[^。；;\n]{0,10}?有效")
+_NEG_OK = re.compile(r"无负偏离|^(?:无|没有|不存在|零|0)")
+_UNIT_YUAN = {"万亿元": 1e12, "亿元": 1e8, "万元": 1e4, "元": 1}
+# 偏离表里「没有偏离」的写法与空值写法；认不出的值不当没问题，按读不出报
+_NO_DEV = re.compile(r"无偏离|无偏差|负偏离(?:为)?0|^(?:无|没有|不偏离|不偏差|完全响应|完全符合|正偏离|正偏差|优于|0)")
+_BLANK_VAL = {"", "/", "／", "—", "-", "－", "＼"}   # 「无」不是空值：偏离表说明写着「如无偏离写“无”」
+# 键值式报价表的标签格（「磋商总价」「投标报价（小写）」）：右边那格是值
+_KV_LABEL = re.compile(r"总价|总报价|报价|合计|金额")
+
+
+def _int_param(raw: str | None) -> int | None:
+    """登记表参数里的整数（「90 天」「90」）；读不出 None。"""
+    m = re.search(r"\d{1,4}", raw or "")
+    return int(m.group()) if m else None
+
+
+def _money(raw: str | None) -> float | None:
+    """登记表「最高限价」取值 → 元数（「2000000 元」「200 万元」「2,000,000.00 元」）；读不出 None。"""
+    m = re.search(r"(\d[\d,，]*(?:\.\d+)?)\s*(万亿元|亿元|万元|元)", raw or "")
+    if m:
+        return float(m.group(1).replace(",", "").replace("，", "")) * _UNIT_YUAN[m.group(2)]
+    m = re.fullmatch(r"\s*[¥￥]?\s*([\d,，]+(?:\.\d+)?)\s*", raw or "")
+    return float(m.group(1).replace(",", "").replace("，", "")) if m else None
+
+
+# 递交前自检两个参数在 structure.md 里的别名：真实登记表的键名写法不固定（「磋商响应文件有效期」
+# 「预算金额 / 最高限价」），按这些词认
+_PARAM_ALIAS = {"响应有效期": ("有效期",), "最高限价": ("限价", "预算", "控制价")}
+_PARAM_HAS = {"响应有效期": "响应有效期", "报价上限": "最高限价"}   # 自检项 → 它要的参数键
+
+
+def _structure_value(structure: dict[str, str], key: str) -> str:
+    """structure.md 取参数值：字段名精确命中优先，不然互相包含，再不然按别名词认
+    （「响应有效期」认得出「磋商响应文件有效期」）。都没有返回空串。"""
+    if key in structure:
+        return structure[key]
+    hit = next((v for k, v in structure.items() if key in k or k in key), None)
+    if hit is not None:
+        return hit
+    return next((v for k, v in structure.items() if any(a in k for a in _PARAM_ALIAS.get(key, ()))), "")
+
+
+def _fm_money(v: float) -> str:
+    return f"{v:,.0f}" if abs(v - round(v)) < 0.005 else f"{v:,.2f}"
+
+
+def _quote_tables(doc) -> list:
+    """偏离表（表头带「偏离」列）——返回 [(表序号, [偏离列下标], 行)]."""
+    out = []
+    for ti, t in enumerate(doc.tables, 1):
+        if not t.rows:
+            continue
+        header = [cell_text_full(c) for c in t.rows[0].cells]
+        cols = [g for g, h in enumerate(header) if "偏离" in h]
+        if cols:
+            out.append((ti, cols, t.rows[1:]))
+    return out
+
+
+def _landing_names(files: list) -> str:
+    return "、".join(p.stem for p in files[:3]) + ("…" if len(files) > 3 else "")
+
+
+def _check_validity(files: list, ctx: dict) -> tuple[str, list[str]]:
+    """响应有效期：落点节里「有效期…N 天」的 N 小于规定天数＝红灯；参数或写法读不出＝读不出。"""
+    texts, structure = ctx["texts"], ctx["structure"]
+    need = _int_param(_structure_value(structure, "响应有效期"))
+    if not need:
+        return "unreadable", ["structure.md 里没有「响应有效期」行（或没写天数），自检没有比对的数"]
+    days = sorted({int(n) for p in files if p in texts for n in
+                   _VALID_POST.findall(texts[p][0]) + _VALID_PRE.findall(texts[p][0])})
+    if not days:
+        return "unreadable", [f"落点节（{_landing_names(files)}）里没找到「有效期 N 天」的写法"
+                              f"——找不到不等于没问题，请对照招标格式件人工核对"]
+    both = f"（各处写法：{'、'.join(map(str, days))} 天，前后不一致）" if len(days) > 1 else ""
+    if days[0] < need:
+        return "red", [f"响应有效期写的是 {days[0]} 天，招标要求不少于 {need} 天{both}"]
+    return "passed", [f"响应有效期 {days[0]} 天（要求不少于 {need} 天）{both}"]
+
+
+def _comment_texts(path: Path) -> list[str]:
+    """节文件里全部批注的正文（word/comments.xml；没有批注部件返回空表）。"""
+    try:
+        with zipfile.ZipFile(path) as z:
+            if "word/comments.xml" not in z.namelist():
+                return []
+            xml = z.read("word/comments.xml").decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return []
+    return [norm(re.sub(r"<[^>]+>", "", m))
+            for m in re.findall(r"<w:comment\b[^>]*>(.*?)</w:comment>", xml, re.S)]
+
+
+def _kv_quote_cells(doc) -> list[tuple[str, str, str]]:
+    """键值式报价表（「磋商总价｜（空）」「投标报价（小写）｜（空）」这种两列表）→
+    [(标签, 值格文字, 坐标)]。标签格须含「总价／总报价／报价／合计／金额」且不是说明文字。"""
+    out: list[tuple[str, str, str]] = []
+    for ti, t in enumerate(doc.tables, 1):
+        try:
+            two_col = len(t.columns) == 2      # 只认两列表；明细表里的「合计」行值在最右列，不算键值
+        except Exception:  # noqa: BLE001
+            two_col = False
+        if not two_col:
+            continue
+        for ri, row in enumerate(t.rows, 1):
+            cells, seen = [], []
+            for g, c in enumerate(row.cells):
+                if any(c._tc is tc for tc in seen):
+                    continue
+                seen.append(c._tc)
+                cells.append((g, c))
+            for (g, c), (g2, c2) in zip(cells, cells[1:]):
+                label = norm(cell_text_full(c))
+                if len(label) <= 24 and _KV_LABEL.search(label) and not re.search(r"说明|备注|注[:：]", label):
+                    out.append((label, cell_text_full(c2).strip(), f"T{ti}R{ri}C{g2 + 1}"))
+    return out
+
+
+def _kv_value(text: str) -> tuple[float | None, str]:
+    """键值格里的金额 → (元数, 大写读出的数)；「小写：¥250,000.00 大写：贰拾伍万元整」都认，读不出 (None, "")。"""
+    m = _LOWER_RE.search(text)
+    low = _num(m.group(1).strip()) if m and m.group(1).strip() else None
+    if low is None:
+        low2 = _money(text)
+        low = low2
+    up = None
+    mu = re.search(r"大\s*写\s*[)）]?\s*[：:]?\s*([^（(\n]{2,40})", text)
+    if mu:
+        cu = _cn_amount(mu.group(1).strip())
+        up = float(cu) if cu is not None else None
+    return (None if low is None else float(low)), ("" if up is None else f"{up:.0f}")
+
+
+def _check_cap(files: list, ctx: dict) -> tuple[str, list[str]]:
+    """报价上限：落点节的总价（成品检查的总价采集＋键值式报价表的「总价」格）超过最高限价＝红灯；
+    读不出总价或限价＝读不出。"""
+    cap = _money(_structure_value(ctx["structure"], "最高限价"))
+    if not cap:
+        return "unreadable", ["structure.md 里没有「最高限价」行（或没写数），自检没有比对的数"]
+    totals: list[dict] = []
+    vals: set[float] = set()
+    blank_kv: list[str] = []
+    for p in files:
+        inspect_docx(p, core_placeholders=False, props=False, totals=totals, scope={})
+        doc = ctx["gdocs"].get(p)
+        if doc is not None:
+            for label, text, _coord in _kv_quote_cells(doc):
+                v, _up = _kv_value(text)
+                if v is not None:
+                    vals.add(v)
+                elif not text:
+                    blank_kv.append(f"「{label}」")
+    vals |= {float(x["value"]) for x in totals
+             if x.get("cat") in ("first", "final") and x.get("value") is not None}
+    if not vals:
+        what = f"「{'」「'.join(blank_kv[:3])}」格空着——报价没填" if blank_kv else "没读出总价——报价没填，或写法认不出"
+        return "unreadable", [f"落点节（{_landing_names(files)}）里{what}（文档检查表里点名的金额格一并看），请人工核对"]
+    both = f"（各处总价：{'、'.join(_fm_money(v) for v in sorted(vals))} 元，前后不一致）" if len(vals) > 1 else ""
+    if max(vals) > cap:
+        return "red", [f"报价 {_fm_money(max(vals))} 元，超过最高限价 {_fm_money(cap)} 元{both}"]
+    return "passed", [f"报价 {_fm_money(min(vals))} 元，最高限价 {_fm_money(cap)} 元{both}"]
+
+
+def _check_deviation(files: list, ctx: dict) -> tuple[str, list[str]]:
+    """负偏离：偏离表「偏离／偏差」列里出现负偏离（「无偏离」不算）达到条款的项数＝红灯；
+    没有偏离表、偏离列空着或写着认不出的值＝读不出。"""
+    trigger = ctx["entry"].get("trigger") or ""
+    m = re.search(r"负偏离[^。；;\n]{0,12}?(\d{1,3})\s*项", trigger)
+    limit = int(m.group(1)) if m else None          # 条款没给项数＝零容忍
+    neg: list[str] = []
+    odd: list[str] = []
+    n_rows = n_blank = 0
+    for p in files:
+        doc = ctx["gdocs"].get(p)
+        if doc is None:
+            continue
+        for ti, t in enumerate(doc.tables, 1):
+            if not t.rows:
+                continue
+            cols = [g for g, c in enumerate(t.rows[0].cells)
+                    if re.search(r"偏离|偏差", cell_text_full(c))]
+            if not cols:
+                continue
+            for ri, row in enumerate(t.rows[1:], 2):
+                n_rows += 1
+                cells = row.cells
+                val = norm("".join(cell_text_full(cells[g]) for g in cols if g < len(cells)))
+                if val in _BLANK_VAL:
+                    n_blank += 1
+                elif "负偏离" in val or "负偏差" in val:
+                    if not _NEG_OK.search(val):
+                        neg.append(f"第 {ti} 张表第 {ri} 行「{val[:16]}」")
+                elif not _NO_DEV.search(val):
+                    odd.append(f"第 {ti} 张表第 {ri} 行「{val[:16]}」")
+    if not n_rows:
+        return "unreadable", [f"落点节（{_landing_names(files)}）里没有带「偏离」或「偏差」列的表格"
+                              f"——偏离表没拷原件或没填，请人工核对"]
+    rule = f"负偏离达 {limit} 项即触犯" if limit else "条款没给项数，按零容忍看"
+    if neg and (limit is None or len(neg) >= limit):
+        return "red", [f"偏离表里有 {len(neg)} 行负偏离（{'、'.join(neg[:4])}"
+                       f"{'…' if len(neg) > 4 else ''}）；条款：{trigger or rule}"]
+    if n_blank and re.search(r"缺项|漏项|漏填|未提供|不齐", trigger):
+        return "red", [f"偏离表 {n_blank} 行偏离列空着（缺项漏项）——条款：{trigger}"]
+    if n_blank or odd:
+        return "unreadable", [f"偏离表 {n_rows} 行：{n_blank} 行偏离列空着"
+                              + (f"、{len(odd)} 行写的是认不出的值（{'、'.join(odd[:3])}）" if odd else "")
+                              + "——空着在评标时按漏项处理，请人工核对"]
+    return "passed", [f"偏离表 {n_rows} 行，负偏离 {len(neg)} 行（{rule}）"]
+
+
+def _check_quote_blanks(files: list, ctx: dict) -> tuple[str, list[str]]:
+    """报价表空格：落点节的成品检查发现里有空金额格、键值式报价表的总价格空着＝红灯；
+    既没有带金额列的表、也没有总价格＝读不出。"""
+    findings: list[dict] = []
+    scope: dict = {}
+    kv_blank: list[str] = []
+    n_kv = 0
+    for p in files:
+        findings += inspect_docx(p, core_placeholders=False, props=False, scope=scope)
+        doc = ctx["gdocs"].get(p)
+        if doc is not None:
+            for label, text, coord in _kv_quote_cells(doc):
+                n_kv += 1
+                if not text:
+                    kv_blank.append(f"{label}（{coord}）")
+    blanks = [f"{f['where']}（{f['what']}）" for f in findings if f["kind"] == "amount_blank"]
+    if blanks or kv_blank:
+        where = "、".join((blanks + kv_blank)[:4]) + ("…" if len(blanks) + len(kv_blank) > 4 else "")
+        return "red", [f"报价表有 {len(blanks) + len(kv_blank)} 处该填的格空着：{where}"]
+    if not scope.get("amount_tables") and not n_kv:
+        return "unreadable", [f"落点节（{_landing_names(files)}）里没认出报价表"
+                              f"（表头须有数量／单价／金额这类列，或有「总价／报价」行），空格没法核，请人工核对"]
+    return "passed", [f"报价表 {scope.get('amount_tables', 0)} 张带金额列、{n_kv} 个总价格，没有空着"]
+
+
+def _check_required(files: list, ctx: dict) -> tuple[str, list[str]]:
+    """必交件齐全：落点节的贴入位还在＝红灯；没有扫描件、节内批注写着缺料＝红灯；
+    既无图又没字的复印件节＝读不出；贴了图或有正文＝通过。"""
+    texts, gdocs = ctx["texts"], ctx["gdocs"]
+    reds, reads, oks = [], [], []
+    for p in files:
+        text = texts[p][0] if p in texts else docx_text(p)[0]
+        n_img = len(gdocs[p].element.body.findall(".//" + qn("a:blip"))) if p in gdocs else 0
+        chars = len(norm(text))
+        lacking = next((c for c in _comment_texts(p) if re.search(r"缺料|待补|尚未|未提供|没有|无材料|暂无", c)), "")
+        if "此处贴入" in text:
+            reds.append(f"「{p.stem}」还是没料的壳（贴入位还在）")
+        elif not n_img and lacking:
+            reds.append(f"「{p.stem}」里没有扫描件，节内批注写着「{lacking[:24]}…」——材料还没到位")
+        elif n_img:
+            oks.append(f"「{p.stem}」已贴入 {n_img} 张图")
+        elif chars >= 200:   # 经验值：没有扫描件形态、正文成篇的按文本件算
+            oks.append(f"「{p.stem}」有正文 {chars} 字")
+        else:
+            reads.append(f"「{p.stem}」里没有图片、正文只有 {chars} 字——复印件应是扫描件，是不是没贴请人工核对")
+    return ("red", reds) if reds else ("unreadable", reads) if reads else ("passed", oks)
+
+
+_CHECKERS = {"响应有效期": _check_validity, "报价上限": _check_cap, "负偏离": _check_deviation,
+             "报价表空格": _check_quote_blanks, "必交件齐全": _check_required}
+
+
+def preflight(work: Path, registry: dict, gdocs: dict, texts: dict) -> dict:
+    """递交前自检：废标清单里标了自检项的条款逐条在落点节文件上核，三态——红灯（确定踩了条款）／
+    读不出（没法下结论，点名请人工核对）／通过；文件内人工与递交动作的条款原样进人工核对清单。
+    拿不准一律读不出：红灯只给确定性结论。清单是旧形态（没有「核对方式」列）时全部为空，
+    输出不变。"""
+    res: dict[str, list[str]] = {"red": [], "unreadable": [], "passed": [], "manual": [], "hints": []}
+    dqs = [(cid, e) for cid, e in sorted(registry.items()) if e["type"] == "DQ"]
+    if not dqs:
+        return res
+    nodes = _outline_nodes(work)
+    cache: dict[str, list[Path]] = {}
+
+    def landing(cid: str) -> list[Path]:
+        if cid not in cache:
+            cache[cid] = _landing_sections(work, nodes, cid) if nodes else []
+        return cache[cid]
+
+    for cid, e in dqs:
+        # 这一块按设计会被模型原样放进收尾汇报（置顶），所以打印形式本身就是用户话：不带内部编号
+        # （D08 真跑：模型把「DQ-06 …」原样贴给了用户），条款按清单行序叫「废标条款 06」
+        tag = f"废标条款 {cid.split('-')[-1]}「{e['text'][:24]}」"
+        cons = f"后果：{e['consequence']}" if e.get("consequence") else ""
+        if e.get("mode") in ("文件内人工", "递交动作"):
+            res["manual"].append(f"{tag}——人工核对（{'递交时' if e['mode'] == '递交动作' else '文件内'}）："
+                                 f"{e.get('trigger') or e['text']}；{cons}")
+            continue
+        fn = _CHECKERS.get(e.get("selfcheck"))
+        if fn is None:
+            continue
+        files = landing(cid)
+        if not files:
+            key = "red" if e["selfcheck"] == "必交件齐全" else "unreadable"
+            res[key].append(f"{tag}：{'必交件在目录里有节点但没有节文件' if key == 'red' else '目录里没有承接它的节文件，没法核'}"
+                            f"——{cons}")
+            continue
+        ctx = {"texts": texts, "gdocs": gdocs, "structure": _structure_rows(work), "entry": e}
+        try:
+            state, detail = fn(files, ctx)
+        except Exception as exc:  # noqa: BLE001
+            state, detail = "unreadable", [f"自检没能执行（{type(exc).__name__}）——请人工核对"]
+        res[state].append(f"{tag}：{'；'.join(detail)}" + (f"——{cons}" if state == "red" else ""))
+    try:
+        res["hints"] = format_blank_hints(work, gdocs)
+    except Exception as exc:  # noqa: BLE001
+        res["hints"] = [f"格式件空格核对没能执行（{type(exc).__name__}）——请人工核对格式件是否填全"]
+    return res
+
+
+def format_blank_hints(work: Path, gdocs: dict) -> list[str]:
+    """格式件空格（提示级）：挂了模板编号的节，表格按网格位对齐原件——原件留空、成品里还空着的格
+    点名。表格是 copy-from 拷来的，行数与原件不一致（插过行）就不比，免得错位报假格。"""
+    outline_path = work / "outline" / "tender-response-docs.md"
+    if not outline_path.is_file():
+        return []
+    tpl_reg = ff_tpl_registry(work)
+    if not tpl_reg:
+        return []
+    text = outline_path.read_text(encoding="utf-8", errors="replace")
+    multi = len(parse_outline(text)) > 1
+    out: list[str] = []
+    for ovol, title, ids in ff_outline_tpl(text):
+        if "索引" in title and ("评分" in title or "评审" in title):
+            continue   # 评分索引表的空格由 scoring_index_gaps 按评分项点名，这里不重复报
+        p = work / "body" / (sanitize_name(ovol) if multi else "") / f"{sanitize_name(title)}.docx"
+        entry = next((tpl_reg[i] for i in ids if i in tpl_reg), None)
+        if p not in gdocs or not entry or not entry["ranges"] or not entry.get("file"):
+            continue
+        md = work / "parse" / entry["file"] / (Path(entry["file"]).stem + ".md")
+        if not md.is_file():
+            continue
+        lo, hi = entry["ranges"][0]
+        orig = table_rows("\n".join(md.read_text(encoding="utf-8", errors="replace").splitlines()[lo - 1:hi]))
+        blanks: list[str] = []
+        for ti, t in enumerate(gdocs[p].tables, 1):
+            if len(t.rows) != len(orig):
+                continue
+            for ri, row in enumerate(t.rows, 1):
+                seen: list = []
+                for g, cell in enumerate(row.cells):
+                    if any(cell._tc is tc for tc in seen):
+                        continue
+                    seen.append(cell._tc)
+                    o = orig[ri - 1][g] if g < len(orig[ri - 1]) else None
+                    if o == "" and not cell_text_full(cell).strip():
+                        blanks.append(f"T{ti}R{ri}C{g + 1}")
+        if blanks:
+            more = "…" if len(blanks) > 8 else ""
+            out.append(f"{title}：原件里留空、成品里还空着 {len(blanks)} 格（{'、'.join(blanks[:8])}{more}）"
+                       f"——能填的填上（revise --cell 按坐标填），确实没有的项请用户确认能否留空")
+    return out
 
 
 def _promise_value(work: Path, key: str) -> str:
@@ -978,7 +1798,9 @@ def _library_old_names(work: Path) -> list[str]:
 
 
 def check_global(work: Path, old_names: list[str], allow: set[str] | None = None,
-                 lib_names: list[str] | None = None) -> tuple[list[str], list[str]]:
+                 lib_names: list[str] | None = None, pre: dict | None = None) -> tuple[list[str], list[str]]:
+    """pre 给了一个字典时，递交前自检的结果明细经它带回（red／unreadable／passed／manual／hints
+    五个列表；登记表是旧形态时保持为空）。"""
     issues: list[str] = []
     warnings: list[str] = []
     body_dir = work / "body"
@@ -1032,6 +1854,31 @@ def check_global(work: Path, old_names: list[str], allow: set[str] | None = None
 
     # 偏离表完整性（报告不是门）：响应列空行 + 与 REQ 登记条数对账
     warnings += deviation_gaps(gdocs, work)
+
+    # 评分线（登记表是新形态才跑——旧形态输出逐字不变）：篇幅跟分值走、评分索引表逐项有行有页码。
+    # 核对自身出错只告警，不拖垮收尾校验
+    try:
+        registry, _scores = _registry_payload(work)
+        warnings += score_landing_hints(work, registry, texts)
+        warnings += scoring_index_gaps(work, gdocs, registry, _outline_nodes(work))
+        warnings += evidence_hints(work, registry, gdocs, texts)
+    except Exception as exc:  # noqa: BLE001
+        warnings.append(f"评分对账（篇幅／评分索引表）未能执行（{type(exc).__name__}），请人工核对")
+
+    # 递交前自检（废标清单带「核对方式」列才跑）：红灯进问题清单——退出码 1、合册照常不拦，
+    # 怎么处置由结论行后面的指令句给；读不出与格式件空格进提示。明细经 pre 交给 main 印块、落 JSON
+    if pre is not None:
+        try:
+            pf = preflight(work, registry, gdocs, texts)
+        except Exception as exc:  # noqa: BLE001
+            pf = {"red": [], "unreadable": [f"递交前自检没能执行（{type(exc).__name__}）"
+                                            f"——废标清单里的条款请人工逐条核对"],
+                  "passed": [], "manual": [], "hints": []}
+        if any(pf.values()):
+            pre.update(pf)
+            issues += [f"〔递交前自检·红灯〕{m}" for m in pf["red"]]
+            warnings += [f"〔递交前自检·读不出〕{m}" for m in pf["unreadable"]]
+            warnings += [f"〔递交前自检·格式件空格〕{m}" for m in pf["hints"]]
 
     # 格式件保真（红线）：挂了 TPL 的节，节内表格须与招标原件格式表同一网格。
     # 核对自身出错只告警——保真核对是防线，不许反过来拖垮收尾校验
@@ -1155,6 +2002,25 @@ _FORMAT_REDLINE_DIRECTIVE = ("[红线指令] 招标格式件表格与原件不�
                              "复检通过后再进第七步合册（合册同样会拒绝）；"
                              "版面难看不改表，加 Word 批注请用户手动处理；"
                              "用户已在对话里明确同意改结构的节，加 --allow-format-change \"<节名>\" 放行。")
+# 递交前自检有红灯：先处理（回节文件改，或把缺的材料向用户点名），再合册交付——合册本身不拦
+_PREFLIGHT_DIRECTIVE = ("[G6 指令] 递交前自检有 {k} 处红灯——先逐条处理：写错的回节文件改，"
+                        "缺的材料向用户点名；确实要等用户给材料的照常进第七步合册，"
+                        "但收尾汇报必须置顶逐条点名红灯与人工核对清单，不许不声不响地带着红灯交付。"
+                        "不向用户问「合册还是先补齐」类岔口。对话口径：交付物=整本 Word 文档"
+                        "——「合册」是内部动作，不进对话、不作提问。")
+
+
+def format_preflight(pre: dict) -> str:
+    """〔递交前自检〕块：一行计数，下面逐条列红灯与人工核对清单（读不出已进提示行，不重复）。
+    模型常只看回显的尾巴——红灯同时进问题清单，结论行后面还会再列一遍。"""
+    n = {k: len(pre.get(k) or []) for k in ("red", "unreadable", "passed", "manual")}
+    lines = [f"〔递交前自检〕红灯 {n['red']}／读不出 {n['unreadable']}／通过 {n['passed']}"
+             f"／人工核对 {n['manual']} 项（废标清单里标了自检项的条款，逐条在节文件上核）"]
+    lines += [f"  🔴 {m}" for m in pre.get("red") or []]
+    if pre.get("manual"):
+        lines.append("  📋 人工核对（脚本核不了，收尾汇报原样置顶）：")
+        lines += [f"    - {m}" for m in pre["manual"]]
+    return "\n".join(lines)
 
 
 def _stage_gate(work: Path) -> None:
@@ -1203,6 +2069,7 @@ def main() -> None:
                         ".json", "--json",
                         hint="check_writing.py --work work --json work/review/check-result.json")
     allow = allow_format_set(args.allow_format_change)
+    pre: dict = {}   # 递交前自检明细（只有全局模式、登记表是新形态时才非空）
 
     if args.guide:
         issues, warnings = check_guide(work)
@@ -1219,7 +2086,7 @@ def main() -> None:
     else:
         old_names = [x for x in args.old_names.split(",") if x.strip()]
         lib_names = _library_old_names(work)
-        issues, warnings = check_global(work, old_names, allow, lib_names=lib_names)
+        issues, warnings = check_global(work, old_names, allow, lib_names=lib_names, pre=pre)
         if not old_names and not lib_names:
             # 名单没人负责时这是常态——不许没查装查过（警告不拦流程：没有素材复用的标书
             # 合法地没有名单），进结果 JSON 随收尾汇报交给模型处置。登记库在而主体悬空时
@@ -1262,10 +2129,15 @@ def main() -> None:
                      else "global"),
             "issues": issues, "warnings": warnings, "findings": findings,
             "user_rules": [{"group": g, "text": t} for g, t in rules],
+            **({"preflight": pre} if pre else {}),   # 递交前自检明细（登记表是新形态才有）
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"[结果已落盘] {out}")
 
     is_global = not (args.guide or args.section or args.analysis or args.outline)
+    n_red = len(pre.get("red") or [])
+    if pre:
+        print(format_preflight(pre))
+        print()
     for w in warnings:
         print(f"⚠️ {w}")
     if findings:
@@ -1284,11 +2156,13 @@ def main() -> None:
         if is_global:
             print(_G6_DIRECTIVE)
         sys.exit(0)
-    print(f"[校验未通过] 共 {len(issues)} 处问题：")
+    print(f"[校验未通过] 共 {len(issues)} 处问题"
+          + (f"（其中递交前自检红灯 {n_red} 处）" if n_red else "") + "：")
     for i in issues:
         print(f"- {i}")
     if is_global:
         print(_FORMAT_REDLINE_DIRECTIVE if any(FORMAT_ISSUE_RE.search(i) for i in issues)
+              else _PREFLIGHT_DIRECTIVE.format(k=n_red) if n_red
               else _G6_DIRECTIVE)
     sys.exit(1)
 

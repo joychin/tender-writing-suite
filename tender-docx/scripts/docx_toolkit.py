@@ -696,46 +696,187 @@ def _iter_all_paragraphs(doc: Document):
                 continue
 
 
-def _solidify_fonts(doc: Document) -> list[str]:
-    """合册终稿字体固化（无条件执行）：theme 东亚字形补显式 + 样式层归一 + run 级固化。
+# 版式管得着的段落样式（正文、各级标题、表题图题、目录各级、封面两样式）：它们的字体是版式写在
+# 样式层的，节内容里直写的字体一律归一到它
+_MANAGED_STYLE = re.compile(r"^(normal|heading [1-9]|标题 ?[1-9]|table caption|figure caption|toc [1-9]|"
+                            r"cover title|cover sub)$", re.I)
+# 中文字体名：名字里有汉字，或拼音／英文名落在常见家族里。西文槽（ascii/hAnsi）挂着这些名字时，
+# 数字与西文会用它的西文字形渲出来——归一到版式给的西文字体；Arial 这类西文字体不动
+_CJK_FACE = re.compile(
+    r"[\u3400-\u9fff]|simsun|simhei|yahei|jhenghei|dengxian|mingliu|kaiti|fangsong|songti|heiti|yuanti|"
+    r"pingfang|hiragino|source han|noto (sans|serif) (cjk|sc|tc)|wenquanyi|meiryo|ms (gothic|mincho)|"
+    r"yu (gothic|mincho)|gungsuh|^fz[a-z]", re.I)
+
+
+def _theme_face(doc: Document, val: str, slot: str, cache: dict | None = None) -> str | None:
+    """主题字体属性（majorEastAsia／minorHAnsi 这类）在主题部件里对应的名字，读不到给 None。
+    同一个取值按 (属性, 槽) 记在 cache 里。"""
+    key = ("theme", val, slot)
+    if cache is not None and key in cache:
+        return cache[key]
+    face = None
+    try:
+        from lxml import etree
+
+        scheme = "major" if val.startswith("major") else "minor"
+        node_tag = _A_NS + ("ea" if slot == "ea" else "latin")
+        for part in _theme_parts(doc):
+            node = etree.fromstring(part.blob).find(
+                f"{_A_NS}theme/{_A_NS}themeElements/{_A_NS}fontScheme/{_A_NS}{scheme}Font/{node_tag}")
+            if node is not None and (node.get("typeface") or "").strip():
+                face = node.get("typeface").strip()
+                break
+    except Exception:
+        face = None
+    if cache is not None:
+        cache[key] = face
+    return face
+
+
+def _chain_face(doc: Document, st, cache: dict | None = None) -> tuple[str | None, str | None]:
+    """样式链上写死的（中文, 西文）字体：自身 → 基样式 → 文档默认值，每个槽取到第一个显式值；
+    只挂主题字体属性的按主题读（主题东亚字形 _set_theme_ea 已补显式）。读不到的槽给 None。
+    按样式号记在 cache 里——一份整本几千段，不逐段去读样式链和主题部件。"""
+    key = ("style", st.style_id if st is not None else "")
+    if cache is not None and key in cache:
+        return cache[key]
+    ea = asc = None
+    holders: list = []
+    cur, hops = st, 0
+    while cur is not None and hops < 8:
+        holders.append(cur.element)
+        cur = cur.base_style
+        hops += 1
+    dd = doc.styles.element.find(qn("w:docDefaults"))
+    dd_rpr = dd.find(f"{qn('w:rPrDefault')}/{qn('w:rPr')}") if dd is not None else None
+    if dd_rpr is not None:
+        holders.append(dd_rpr)
+    for holder in holders:
+        if ea is not None and asc is not None:
+            break
+        rpr = holder if holder is dd_rpr else holder.find(qn("w:rPr"))   # 样式的 run 属性，不是段落标记那份
+        rf = rpr.find(qn("w:rFonts")) if rpr is not None else None
+        if rf is None:
+            continue
+        if ea is None:
+            ea = (rf.get(qn("w:eastAsia")) or "").strip() or None
+            if ea is None and rf.get(qn("w:eastAsiaTheme")):
+                ea = _theme_face(doc, rf.get(qn("w:eastAsiaTheme")), "ea", cache)
+        if asc is None:
+            asc = (rf.get(qn("w:ascii")) or "").strip() or None
+            if asc is None and rf.get(qn("w:asciiTheme")):
+                asc = _theme_face(doc, rf.get(qn("w:asciiTheme")), "latin", cache)
+    if cache is not None:
+        cache[key] = (ea, asc)
+    return ea, asc
+
+
+def _para_face(doc: Document, p, sname: str, cache: dict) -> tuple[str, str]:
+    """这个段落该用的（中文, 西文）字体：表格里按表格口径；版式管得着的样式按样式层写的；其余按
+    样式族回落（标题/封面族→标题一级的字体或黑体，别的→正文字体或宋体）。"""
+    if next(p._p.iterancestors(qn("w:tbl")), None) is not None:
+        lt = _lay_table()
+        return lt["ea"], lt["ascii"]
+    ea = asc = None
+    if sname and _MANAGED_STYLE.match(sname):
+        try:
+            ea, asc = _chain_face(doc, p.style, cache)
+        except Exception:  # noqa: BLE001
+            ea = asc = None
+    if any(k in sname for k in _HEADING_FONT_KEYS):
+        h = _lay("headings", "1", default={}) or {}
+        return ea or h.get("ea") or "黑体", asc or h.get("ascii") or "黑体"
+    b = _lay("body", default={}) or {}
+    return ea or b.get("ea") or "宋体", asc or b.get("ascii") or "Times New Roman"
+
+
+def _top_block(el, body):
+    """el 所在的正文顶层块（body 的直接子元素）。"""
+    top = el
+    while top.getparent() is not None and top.getparent() is not body:
+        top = top.getparent()
+    return top
+
+
+def _body_kids(doc) -> list:
+    """正文顶层块（不含末尾的节属性）。docxcompose 把节文件的块逐个 deepcopy 追加在它后面——
+    合并前后各数一次，多出来的就是这一节带进来的块。"""
+    return [el for el in doc.element.body if el.tag != qn("w:sectPr")]
+
+
+def _solidify_fonts(doc: Document, normalize=None) -> list[str]:
+    """合册终稿字体固化（无条件执行）：theme 东亚字形补显式 + 样式层归一 + run 级固化；
+    normalize 给了（节文件带进整本的顶层块集合）再加一道直写字体归一。
 
     模板会被 skill 更新/重装覆盖，单靠模板归一不保险；copy-from 拷入的历史标书
     run 还带着 w:*Theme 越权属性或缺失 eastAsia，主题解析最终仍可能落到日文分支
     （真机整本混排 ＭＳ 明朝 的三层根因）。终稿后处理三层齐下，让字体问题在
-    交付面上不可能复发。返回说明行供回显。"""
+    交付面上不可能复发。
+
+    直写字体归一只管节文件带进来的内容，且只动带 w:rFonts 的 run：中文字体一律改成版式
+    给这个位置定的（_para_face），西文槽挂着中文字体名的改成版式的西文字体。素材拷入的
+    run 直写着微软雅黑/等线，样式层归一了也压不住（直写优先），只填缺失拦不住它（2026-12-04
+    真机：35 节的技术标正文与表格里几百个 run 混着雅黑/等线）。封面节与挂了格式件编号的节
+    不在 normalize 里——设计字体与招标原件的样子不动；合册自己生成的段落（目录标题、简式
+    封面）也不在，它们带着引擎刻意写的直写字体。页眉页脚只填缺失（公司页眉的文字字体是
+    登记时提取的资产）。返回说明行供回显。"""
     notes: list[str] = []
     n_theme = _set_theme_ea(doc)
     if n_theme:
         notes.append(f"主题东亚字形补显式 {n_theme} 处")
     notes += ensure_cjk_theme(doc)
-    stripped = filled = 0
+    stripped = filled = normalized = latin = 0
+    body = doc.element.body
+    cache: dict = {}
+
+    def _solidify(rf, ea_t: str, asc_t: str, norm: bool) -> None:
+        nonlocal stripped, filled, normalized, latin
+        for theme_attr, _ in THEME_FONT_ATTRS:
+            if rf.get(qn(theme_attr)) is not None:
+                del rf.attrib[qn(theme_attr)]  # 主题属性优先于显式字体，终稿一律剥掉
+                stripped += 1
+        ea = rf.get(qn("w:eastAsia"))
+        if ea is None:
+            rf.set(qn("w:eastAsia"), ea_t)
+            filled += 1
+        elif norm and ea != ea_t:
+            rf.set(qn("w:eastAsia"), ea_t)  # 直写的杂字体：盖成版式给这个位置定的
+            normalized += 1
+        if norm:
+            for attr in ("w:ascii", "w:hAnsi"):
+                v = rf.get(qn(attr))
+                if v and v != asc_t and _CJK_FACE.search(v):
+                    rf.set(qn(attr), asc_t)
+                    latin += 1
+
     for p in _iter_all_paragraphs(doc):
         try:
             sname = (p.style.name if p.style is not None else "") or ""
         except Exception:
             sname = ""
-        if any(k in sname for k in _HEADING_FONT_KEYS):
-            face = _lay("headings", "1", "ea", default=None) or "黑体"   # 登记了公司版式：标题的中文跟版式
-        else:
-            face = _lay("body", "ea", default=None) or "宋体"
-        for r in p.runs:
-            rpr = r._element.rPr
+        ea_t, asc_t = _para_face(doc, p, sname, cache)
+        norm = normalize is not None and _top_block(p._p, body) in normalize
+        if norm:
+            ppr = p._p.find(qn("w:pPr"))
+            mark = ppr.find(qn("w:rPr")) if ppr is not None else None  # 段落标记（¶）的直写字体
+            if mark is not None and mark.find(qn("w:rFonts")) is not None:
+                _solidify(mark.find(qn("w:rFonts")), ea_t, asc_t, True)
+        # 元素级遍历：p.runs 只够得着段落的直接子 run，超链接里的 run 会漏
+        for r in p._element.iter(qn("w:r")):
+            rpr = r.find(qn("w:rPr"))
             if rpr is None:
                 continue  # 无 rPr 的 run 全靠样式继承——归一过的样式层已安全
             rf = rpr.find(qn("w:rFonts"))
             if rf is None:
                 continue
-            for theme_attr, _ in THEME_FONT_ATTRS:
-                if rf.get(qn(theme_attr)) is not None:
-                    del rf.attrib[qn(theme_attr)]  # 主题属性优先于显式字体，终稿一律剥掉
-                    stripped += 1
-            if rf.get(qn("w:eastAsia")) is None:
-                rf.set(qn("w:eastAsia"), face)
-                filled += 1
+            _solidify(rf, ea_t, asc_t, norm)
     if stripped:
         notes.append(f"摘 run 级主题字体属性 {stripped} 处")
     if filled:
         notes.append(f"run 级东亚字体固化 {filled} 处")
+    if normalized or latin:
+        parts = ([f"中文 {normalized} 处"] if normalized else []) + ([f"西文槽里的中文字体 {latin} 处"] if latin else [])
+        notes.append("节内容直写字体归一到版式：" + "、".join(parts))
     return notes
 
 
@@ -769,8 +910,9 @@ def _clear_first_line_indent(p) -> None:
         del ind.attrib[qn("w:firstLineChars")]
 
 
-# 内置标题族：一级 16 磅、二级与三级 14 磅、四级 12 磅，黑体加粗。基准模板的 setup_styles 与
-# 用户模板缺样式时的补建（_ensure_builtin_styles）共用这一份定义
+# 内置标题族：一级 16 磅、二级与三级 14 磅、四级 12 磅，黑体加粗、不斜。基准模板的 setup_styles 与
+# 用户模板缺样式时的补建（_ensure_builtin_styles）共用这一份定义。斜体要显式关：python-docx 默认
+# 模板的四级标题自带斜体（与日文字体泄漏同一来源），三层目录成常态后要点节下的小标题普遍落四级
 _HEADING_SPECS = (("Heading 1", 16), ("Heading 2", 14), ("Heading 3", 14), ("Heading 4", 12))
 
 
@@ -778,6 +920,10 @@ def _apply_heading_spec(st, size: int) -> None:
     st.font.name = "黑体"
     st.font.size = Pt(size)
     st.font.bold = True
+    st.font.italic = False
+    ics = st.element.get_or_add_rPr().find(qn("w:iCs"))      # 复杂文种斜体槽，默认模板的四级标题也带着
+    if ics is not None:
+        st.element.get_or_add_rPr().remove(ics)
     st.font.color.rgb = None
     set_east_asia(st.element, "黑体")
 
@@ -2763,18 +2909,26 @@ def _clone_with_images(el, src_doc, tgt_doc):
 
 
 # ---------------------------------------------------------------- diagram（真图：matplotlib 基线 + mermaid 自动排版，字体探测回落）
-# 出图基准：matplotlib 画布物理宽恒等于基准版心宽（_DIAGRAM_CONTENT_CM），所以图内字号
+# 出图基准：matplotlib 画布物理宽缺省等于基准版心宽（_DIAGRAM_CONTENT_CM），所以图内字号
 # 就是纸面磅数（image 插图时按实际版心插入，与基准差通常 ≤5%，纸上字号近似不变）。
-# 纸上高度超一页（_DIAGRAM_MAX_H_CM）或 mermaid 档纸面字号低于下限（_PAPER_FONT_MIN，
-# 经验值）都不静默出图：die(2) 请模型把 spec 拆成两张分图。
+# 图内文字装得下才出图：泳道/流程降级版/分层/矩阵按内容排——文字真量宽、装不下折行
+# （至多 _FIT_MAX_LINES 行，不截断），再放不下把画布加宽、插入时整图缩到版心（纸上字号＝
+# 图内字号×缩放比，记进旁车 font_pt）。缩到纸上字号低于 _PAPER_FONT_MIN（经验值）或纸面高度
+# 超一页（_DIAGRAM_MAX_H_CM）都不静默出图：die(2) 请模型精简文字或把 spec 拆成两张分图；
+# 排好的图先过几何对账（_Plan.finish），对不上同样不出图。
 # 旁车文件 <out>.diagram.json 记 kind/engine/width_cm/height_cm/font_pt——image 插图时按
 # width_cm 插（不拉满版心），纸上字号即 font_pt；没有旁车文件时 image 行为不变。
 
 _DIAGRAM_CONTENT_CM = 15.0   # 出图基准版心宽（内置口径：A4 页宽 21 − 左右边距 3×2）
 _DIAGRAM_MAX_H_CM = 22.0     # 纸上高度上限（一页可用：A4 高 29.7 − 上下边距与页眉脚，经验值）
-_PAPER_FONT_MIN = 6.0        # mermaid 档纸面字号下限（经验值，低于它印出来不可读）
+_PAPER_FONT_MIN = 6.0        # 纸面字号下限（经验值，低于它印出来不可读）
+_MERMAIDX_VER = "0.11.3"     # 流程图 mermaid 自动排版的可选依赖（锁版本）
+        # mermaid 档纸面字号下限（经验值，低于它印出来不可读）
 _MMD_FONT_PX = 18            # mermaid init 全局字号（CSS px；连线标签继承同字号）
 _PX2PT = 72.0 / 2.54         # CSS px → 纸面磅（按出图宽度换算时用）
+_MMD_NATURAL_PT = _MMD_FONT_PX * 72.0 / 96.0   # 13.5 磅：mermaid 字号的 CSS 物理大小（1 像素＝1/96 英寸）——
+                                               # 图不放大到超过它（改前三步小流程被拉到 39–45 磅，2026-12-05 实测）
+_MMD_WRAP_PX = 220           # mermaid 标签一行最宽（SVG 像素，约 12 个汉字宽）；超过由套件先折行再写进源码
 _FIG_PT = {"node": 9, "lane": 10.5, "title": 12, "tick": 8.5}   # 各要素纸面磅（内置口径，正文 12 磅的 0.75/1.0/1.0/0.71）
 
 
@@ -2808,6 +2962,7 @@ def _matplotlib_with_cjk():
     except ImportError:
         die("环境无 matplotlib——真图阶梯改走宿主渲染（HTML/浏览器截图出 PNG 再 image 插入），"
             "或先执行：pip install matplotlib", 2)
+    matplotlib.use("Agg")   # 只存 PNG、不开窗口；离屏量文字与收尾对账都要 Agg 的渲染器
     font = _cjk_font()
     if font is None:
         die("未检测到中文字体——真图会显示乱码，真图阶梯改走宿主渲染"
@@ -2831,6 +2986,423 @@ def _fig_new(h_in: float, kind: str):
             f"——把 spec 拆成两张分图分别出图（如上下两段流程、两批任务）", 2)
     fig, ax = plt.subplots(figsize=(_content_w_in(), h_in), dpi=200)
     return fig, ax
+
+
+# ---- 文字度量与折行：图内文字装不下就折行，任何地方都不截断（节点名是标书正文的一部分）。
+# 常州真机（2026-12-04，qwen 宿主，18 张图 15 张以上错乱）：泳道节点框按 4–6 字的合成夹具定死
+# 约 1.4 厘米，真实标签 9–15 字，字是框的两倍宽、四溢互压；放不下的一律截成 8 字＋「…」；
+# 流程降级版的回边直接穿过中间的节点。这一节起框宽按出图同款字体真量，排好的图先对账再落盘。
+
+_FIT_MAX_LINES = 4          # 图内一处文字最多折到几行；再多放不下就整图缩放
+_FIT_LH = 1.28              # 折行行距（倍字号）
+_FIG_DPI = 200
+_LABEL_PAD_PT = 1.5         # 连线标签白底的外留白（磅）
+_LABEL_CLEAR_CM = 0.14      # 标签四周要离别的连线多远（厘米，连白底留白算进去还要再空一截）：贴边走过的线会被白底吃掉一截
+_HEAD_LEN_CM = 0.24         # 箭头本体的长与半宽（厘米）——mutation_scale 10、线宽 1 磅、200dpi 下实测 0.22／0.09，
+_HEAD_HALF_CM = 0.10        # 取整留一点余量；箭头比线宽，标签离线够远也可能盖住箭头的翼（2026-12-05 肉眼抓到）
+_FIT_TOL_CM = 0.02          # 几何对账的容差（厘米）：小于它的贴合不算相交
+_NO_LINE_START = set("）」』】》〉，。、；：！？%”’")
+_NO_LINE_END = set("（「『【《〈“‘")
+_MEASURE = None
+_TEXT_WH: dict = {}
+
+
+def _pt2cm(pt: float) -> float:
+    return pt * 2.54 / 72.0
+
+
+def _measure_text(s: str, pt: float, bold: bool = False) -> tuple:
+    """量一段文字的宽高（磅）：出图同款字体、同一 DPI 离屏真量（拉丁字母宽窄不一、各平台
+    中文字体也不同，按字数估出来的框装不下真字）。不经 pyplot 开画布，免得动当前图。"""
+    global _MEASURE
+    if _MEASURE is None:
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+        f = Figure(figsize=(2, 2), dpi=_FIG_DPI)
+        FigureCanvasAgg(f)
+        _MEASURE = (f, f.canvas.get_renderer(), f.text(0, 0, "x", linespacing=_FIT_LH))
+    fig, renderer, t = _MEASURE
+    key = (s, pt, bold)
+    hit = _TEXT_WH.get(key)
+    if hit is None:
+        t.set_text(s)
+        t.set_fontsize(pt)
+        t.set_fontweight("bold" if bold else "normal")
+        bb = t.get_window_extent(renderer=renderer)
+        hit = (bb.width * 72 / fig.dpi, bb.height * 72 / fig.dpi)
+        _TEXT_WH[key] = hit
+    return hit
+
+
+def _text_tokens(s: str) -> list:
+    """折行单位：拉丁字母数字连成词（不从词中间断）、汉字与全角标点逐字、空白单独成段。"""
+    return re.findall(r"[A-Za-z0-9][A-Za-z0-9_.\-:/]*|\s+|.", s)
+
+
+def _greedy_lines(toks: list, ws: list, max_w: float) -> list:
+    lines, cur, cur_w = [], [], 0.0
+    for tok, w in zip(toks, ws):
+        if cur and not tok.isspace() and cur_w + w > max_w + 1e-6:
+            lines.append(cur)
+            cur, cur_w = [], 0.0
+        if not cur and tok.isspace():
+            continue
+        cur.append(tok)
+        cur_w += w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _kinsoku(lines: list) -> list:
+    """行首不留句读与闭括号、行尾不留开括号：把上一行末尾的那个字挪下来。"""
+    def solid(line, last):
+        idx = range(len(line) - 1, -1, -1) if last else range(len(line))
+        return next((j for j in idx if not line[j].isspace()), None)
+    for i in range(1, len(lines)):
+        while True:
+            j, k = solid(lines[i - 1], True), solid(lines[i], False)
+            if j is None or j == 0 or k is None:
+                break
+            if lines[i - 1][j] in _NO_LINE_END or lines[i][k] in _NO_LINE_START:
+                lines[i].insert(0, lines[i - 1].pop(j))
+            else:
+                break
+    return lines
+
+
+def _balanced_lines(toks: list, ws: list, n: int) -> list:
+    """折成不超过 n 行、各行尽量等宽：行宽上限取「恰好还放得下 n 行」的最小值（二分）。"""
+    lo, hi = max(ws), sum(ws)
+    for _ in range(12):
+        mid = (lo + hi) / 2
+        if len(_greedy_lines(toks, ws, mid)) <= n:
+            hi = mid
+        else:
+            lo = mid
+    return _greedy_lines(toks, ws, hi)
+
+
+def _fit_lines(s, pt: float, budget_cm: float, max_lines: int = _FIT_MAX_LINES, bold: bool = False) -> list:
+    """把一段图内文字折成行：整段放得下预算宽就一行；放不下就折到刚好放得下的最少行数，
+    至多 max_lines 行（再长也只折到 max_lines 行、行宽超出预算，交给整图缩放）。
+    各行拼起来逐字等于原文——这里不截断。"""
+    s = " ".join(str(s).split())
+    if not s:
+        return [""]
+    toks = _text_tokens(s)
+    ws = [_measure_text(t, pt, bold)[0] for t in toks]
+    budget_pt = budget_cm / _pt2cm(1)
+    if sum(ws) <= budget_pt + 1e-6:
+        return [s]
+    n = len(_greedy_lines(toks, ws, budget_pt))
+    # 短标签不碎拆：平均每行至少留 3 个字（四个字的名称最多拆两行，不拆成竖着的一列）
+    cap = min(max_lines, max(1, math.ceil(sum(ws) / pt / 3)))
+    lines = _kinsoku(_balanced_lines(toks, ws, min(n, cap)))
+    return ["".join(line).strip() for line in lines]
+
+
+def _text_box(lines: list, pt: float, pad_x: float, pad_y: float, bold: bool = False) -> tuple:
+    """装得下这几行文字的框：文字宽高＋留白（厘米）。"""
+    w_pt, h_pt = _measure_text("\n".join(lines), pt, bold)
+    return _pt2cm(w_pt) + 2 * pad_x, _pt2cm(h_pt) + 2 * pad_y
+
+
+def _pick_budget(width_of, b_hi: float) -> float:
+    """二分行宽预算，取能把自然宽度放进版心的最大值（折行最少）；预算压到 0 都放不下时
+    返回 0，交调用方整图缩放。width_of 对预算单调：预算越宽图越宽。"""
+    if width_of(b_hi) <= _DIAGRAM_CONTENT_CM:
+        return b_hi
+    lo, hi = 0.0, b_hi          # lo 已知放得下，hi 已知放不下
+    if width_of(lo) > _DIAGRAM_CONTENT_CM:
+        return lo
+    for _ in range(10):
+        mid = (lo + hi) / 2
+        if width_of(mid) <= _DIAGRAM_CONTENT_CM:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _title_lines(spec: dict, title_pt: float, budget: float) -> list:
+    t = " ".join(str(spec.get("title") or "").split())
+    return _fit_lines(t, title_pt, budget, 2) if t else []
+
+
+def _open_plan(L: dict, kind: str) -> tuple:
+    """按排版结果开画布：纸面高度超一页、缩到版心后纸上字号低于下限，都不出图。"""
+    node_pt = _fig_pt()["node"]
+    if L["h"] > _DIAGRAM_MAX_H_CM:
+        die(f"{kind}规模太大：纸面高度约 {L['h']:.1f} 厘米，超过一页可用高度（{_DIAGRAM_MAX_H_CM:.0f} 厘米）"
+            f"——把 spec 拆成两张分图分别出图（如上下两段流程、两批任务）", 2)
+    k = min(1.0, _DIAGRAM_CONTENT_CM / L["w"])
+    if k * node_pt < _PAPER_FONT_MIN:
+        die(f"{kind}规模太大：缩到版心宽后纸上字号只有 {k * node_pt:.1f} 磅（下限 {_PAPER_FONT_MIN:g} 磅）"
+            f"——精简文字，或把 spec 拆成两张分图分别出图", 2)
+    return _Plan(L["w"], L["h"]), k
+
+
+# 风险矩阵的九档灰阶，按严重度铺满整个范围（左下最轻、右上最重）。浅灰配深字、深灰配白字，
+# 档位刻意跳过「深字浅字都不够清楚」的中间灰：每一档的文字对比度都不低于 4.5（E138n 钉住）。
+# 改前只有五档且封顶——5×5 里一多半格子同色，最深一档 #7f7f7f 配白字对比度只有 4.0（2026-12-05 实测）。
+_MATRIX_SHADES = ["#ffffff", "#dcdcdc", "#b9b9b9", "#a0a0a0", "#888888",
+                  "#6b6b6b", "#545454", "#3d3d3d", "#262626"]
+
+
+def _ink_for(fill: str) -> str:
+    """格子里文字的颜色：按底色的相对亮度实算，白字与墨色字哪个对比度高用哪个。"""
+    def lum(channel):
+        v = int(channel, 16) / 255.0
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+    r, g, b = (lum(fill[i:i + 2]) for i in (1, 3, 5))
+    rel = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    return "#ffffff" if 1.05 / (rel + 0.05) >= (rel + 0.05) / 0.0591 else "#1a1a1a"
+
+
+def _rect_hit(a, b, tol: float = _FIT_TOL_CM) -> bool:
+    """两个矩形是否有超过容差的公共面积。矩形＝(x0, y0, x1, y1)，厘米。"""
+    return min(a[2], b[2]) - max(a[0], b[0]) > tol and min(a[3], b[3]) - max(a[1], b[1]) > tol
+
+
+def _clip_params(p, q, r, tol: float = 0.0):
+    """线段 p→q 落在矩形内的参数区间 (t0, t1)（Liang–Barsky；矩形先向内收 tol）；不相交返回 None。"""
+    r = (r[0] + tol, r[1] + tol, r[2] - tol, r[3] - tol)
+    x0, y0 = p
+    dx, dy = q[0] - x0, q[1] - y0
+    t0, t1 = 0.0, 1.0
+    for pp, qq in ((-dx, x0 - r[0]), (dx, r[2] - x0), (-dy, y0 - r[1]), (dy, r[3] - y0)):
+        if pp == 0:
+            if qq < 0:
+                return None
+        else:
+            t = qq / pp
+            if pp < 0:
+                t0 = max(t0, t)
+            else:
+                t1 = min(t1, t)
+    return (t0, t1) if t0 <= t1 else None
+
+
+def _seg_rect_hit(p, q, r, tol: float = 0.04) -> bool:
+    """线段落进矩形内部的长度是否超过容差（矩形先向内收 tol）：贴着框边出入节点的那一点不算穿框。"""
+    seg = _clip_params(p, q, r, tol)
+    return bool(seg) and (seg[1] - seg[0]) * math.hypot(q[0] - p[0], q[1] - p[1]) > tol
+
+
+def _twin_line(ra, rb, ca, cb, off) -> list | None:
+    """双向相连的两个节点里一条连线的可见段：把两节点中心的连线整条垂直平移 off，再裁到两个
+    节点的边框上（从 a 的边框出、到 b 的边框进）。平移后的线不穿过某个节点时返回 None。
+    不能用「把目标点挪一点、再从节点中心连线」代替：节点是扁长的，从中心出发的线只落在长边上，
+    挪动量变成沿着长边挪，两条线并不分开（2026-12-05 E129 回归坐实）。"""
+    pa, pb = (ca[0] + off[0], ca[1] + off[1]), (cb[0] + off[0], cb[1] + off[1])
+    sa, sb = _clip_params(pa, pb, ra), _clip_params(pa, pb, rb)
+    if not sa or not sb or sa[1] >= sb[0]:
+        return None
+    dx, dy = pb[0] - pa[0], pb[1] - pa[1]
+    return [(pa[0] + dx * sa[1], pa[1] + dy * sa[1]), (pa[0] + dx * sb[0], pa[1] + dy * sb[0])]
+
+
+def _line_label_cands(p, q, lw, lh, em) -> list:
+    """直线上放标签的候选中心（厘米）：先骑在线上（白底盖线，mermaid 的样子），再往两端挪，
+    最后挪到线的一侧。哪个能用由 _Plan.label 逐个对账决定。"""
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    out = [(p[0] + dx * t, p[1] + dy * t) for t in (0.5, 0.68, 0.32, 0.8, 0.2)]
+    ln = math.hypot(dx, dy)
+    if ln:   # 贴着线的一侧：沿线垂直方向挪「标签框在该方向上的半宽＋间隙」——斜线上上下左右挪不解决问题
+        nx, ny = -dy / ln, dx / ln
+        gap = (abs(nx) * lw + abs(ny) * lh) / 2 + 0.45 * em
+        out += [(p[0] + dx * t + nx * gap * sgn, p[1] + dy * t + ny * gap * sgn)
+                for t in (0.5, 0.35, 0.65) for sgn in (1, -1)]
+    for t in (0.5, 0.32, 0.68):
+        cx, cy = p[0] + dx * t, p[1] + dy * t
+        out += [(cx, cy + lh / 2 + 0.55 * em), (cx, cy - lh / 2 - 0.55 * em),
+                (cx - lw / 2 - 0.45 * em, cy), (cx + lw / 2 + 0.45 * em, cy)]
+    return out
+
+
+def _label_size(s: str, pt: float) -> tuple:
+    """连线标签连白底一起算的宽高（厘米）。"""
+    pad = _pt2cm(_LABEL_PAD_PT)
+    return _text_box([s], pt, pad, pad)
+
+
+class _Plan:
+    """一张图的排版账本（内容坐标，厘米，原点在左下）：节点框、文字框、连线段先记账再落笔，
+    每次落笔前对账——文字出框、文字互压、连线穿框、标签压别的连线，任何一条成立就换位置。
+    收尾 finish() 再拿实际渲染出来的文字框与账面核一遍。画布比内容宽时内容居中。"""
+
+    def __init__(self, w: float, h: float):
+        import matplotlib.pyplot as plt
+        self.w, self.h = w, h
+        canvas = max(w, _DIAGRAM_CONTENT_CM)
+        self.fig = plt.figure(figsize=(canvas / 2.54, h / 2.54), dpi=_FIG_DPI)
+        self.ax = self.fig.add_axes([0, 0, 1, 1])
+        self.ax.set_xlim(-(canvas - w) / 2, w + (canvas - w) / 2)
+        self.ax.set_ylim(0, h)
+        self.ax.axis("off")
+        self.nodes: dict = {}      # 键 → 节点框
+        self.texts: list = []      # (文字框, 归属节点键)
+        self.edges: dict = {}      # 边键 → [(起点, 终点), …]
+        self.labels: dict = {}     # 边键 → 标签框（连白底）
+        self.heads: dict = {}      # 边键 → 箭头本体的外接框
+        self.drawn: list = []      # (Text 对象, 账面文字框)
+
+    def deco(self, x0, y0, w, h, fill):
+        """纯底色（泳道色带、分层色带）：不记账，连线与文字可以从它上面过。"""
+        from matplotlib.patches import FancyBboxPatch
+        self.ax.add_patch(FancyBboxPatch((x0, y0), w, h, boxstyle="square,pad=0",
+                                         facecolor=fill, edgecolor="none", zorder=1))
+
+    def rule(self, x0, y0, x1, y1, color="#bfbfbf"):
+        """分隔线（泳道界线一类）：只画不记账。"""
+        self.ax.plot([x0, x1], [y0, y1], color=color, linewidth=0.6, zorder=1.5,
+                     solid_capstyle="butt")
+
+    def node(self, key, cx, cy, w, h, fill="#ffffff", ec="#333333", lw=0.9, rounded=True):
+        """节点框：登记后连线与别的文字都躲着它。"""
+        from matplotlib.patches import FancyBboxPatch
+        style = "round,pad=0,rounding_size=0.08" if rounded else "square,pad=0"   # 圆角半径是数据单位（厘米）
+        self.ax.add_patch(FancyBboxPatch((cx - w / 2, cy - h / 2), w, h, boxstyle=style,
+                                         facecolor=fill, edgecolor=ec, linewidth=lw, zorder=3))
+        self.nodes[key] = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+        return self.nodes[key]
+
+    def block(self, key, cx, cy, lines, pt, pad_x, pad_y, **kw) -> tuple:
+        """带文字的节点框：框随文字大小走。返回 (宽, 高)。"""
+        w, h = _text_box(lines, pt, pad_x, pad_y)
+        self.node(key, cx, cy, w, h, **kw)
+        self.text("\n".join(lines), cx, cy, pt, owner=key)
+        return w, h
+
+    def text(self, s, x, y, pt, owner=None, bold=False, color="#1a1a1a", bg=False, zorder=4,
+             rotation=0, ha="center"):
+        w = _pt2cm(_measure_text(s, pt, bold)[0])
+        h = _pt2cm(_measure_text(s, pt, bold)[1])
+        if rotation:
+            w, h = h, w
+        x0 = x if ha == "left" else x - w / 2
+        r = (x0, y - h / 2, x0 + w, y + h / 2)
+        kw = dict(ha=ha, va="center", fontsize=pt, linespacing=_FIT_LH, color=color, zorder=zorder)
+        if bold:
+            kw["fontweight"] = "bold"
+        if rotation:
+            kw["rotation"] = rotation
+        if bg:
+            kw["bbox"] = dict(facecolor="white", edgecolor="none", pad=_LABEL_PAD_PT)
+        t = self.ax.text(x, y, s, **kw)
+        self.drawn.append((t, r))
+        self.texts.append((r, owner))
+        return t
+
+    def edge_ok(self, pts) -> bool:
+        """这条折线能不能画：任何一段穿进已登记的节点框就不行（只查不画，给挑走法用）。"""
+        return not any(_seg_rect_hit(p, q, nr) for nr in self.nodes.values()
+                       for p, q in zip(pts, pts[1:]))
+
+    def edge(self, key, pts) -> bool:
+        """折线连线（箭头画在末段）：穿框就不画、返回 False。线与箭头打「edge:<键>」标记，
+        与标签的「elabel:<键>」配对（电池的独立探针据此放行标签自己这条线）。"""
+        if not self.edge_ok(pts):
+            return False
+        ln, = self.ax.plot([p[0] for p in pts], [p[1] for p in pts], color="#333333", linewidth=1.0,
+                           solid_joinstyle="miter", solid_capstyle="butt", zorder=2)
+        ann = self.ax.annotate("", xy=pts[-1], xytext=pts[-2], zorder=2,
+                               arrowprops=dict(arrowstyle="-|>", color="#333333", linewidth=1.0,
+                                               mutation_scale=10, shrinkA=0, shrinkB=0))
+        ln.set_gid("edge:" + str(key))
+        ann.set_gid("edge:" + str(key))
+        self.edges[key] = list(zip(pts, pts[1:]))
+        q, r = pts[-1], pts[-2]
+        ln_ = math.hypot(q[0] - r[0], q[1] - r[1]) or 1.0
+        ux, uy = (q[0] - r[0]) / ln_, (q[1] - r[1]) / ln_
+        bx, by = q[0] - ux * _HEAD_LEN_CM, q[1] - uy * _HEAD_LEN_CM     # 箭头底边的中点
+        cx, cy = -uy * _HEAD_HALF_CM, ux * _HEAD_HALF_CM
+        self.heads[key] = (min(q[0], bx + cx, bx - cx), min(q[1], by + cy, by - cy),
+                           max(q[0], bx + cx, bx - cx), max(q[1], by + cy, by - cy))
+        return True
+
+    def free(self, r, own_edge=None) -> bool:
+        """这块地方干不干净：在画布内、不压任何节点框与文字、不被别的连线穿过。"""
+        if r[0] < 0.02 or r[1] < 0.02 or r[2] > self.w - 0.02 or r[3] > self.h - 0.02:
+            return False
+        if any(_rect_hit(r, nr) for nr in self.nodes.values()):
+            return False
+        if any(_rect_hit(r, tr) for tr, _ in self.texts):
+            return False
+        er = (r[0] - _LABEL_CLEAR_CM, r[1] - _LABEL_CLEAR_CM,
+              r[2] + _LABEL_CLEAR_CM, r[3] + _LABEL_CLEAR_CM)
+        if any(k != own_edge and _seg_rect_hit(p, q, er) for k, segs in self.edges.items() for p, q in segs):
+            return False
+        return not any(k != own_edge and _rect_hit(er, hb) for k, hb in self.heads.items())
+
+    def label(self, key, s, pt, cands) -> bool:
+        """连线标签：候选中心依次试，第一个四周干净的落下（白底盖住自己这条线）。"""
+        w, h = _label_size(s, pt)
+        for cx, cy in cands:
+            r = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+            if self.free(r, own_edge=key):
+                self.text(s, cx, cy, pt, bg=True, zorder=5).set_gid("elabel:" + str(key))
+                self.labels[key] = r
+                return True
+        return False
+
+    def finish(self, kind: str) -> None:
+        """收尾对账（两道）：账面上——文字在自己的归属框里、文字两两不相交、连线不穿任何框、
+        标签不压节点与别的连线；渲染上——实际画出来的文字框落在账面框里。过不了就不出图。"""
+        bad = []
+        for r, owner in self.texts:
+            nr = self.nodes.get(owner) if owner else None
+            if owner and (nr is None or r[0] < nr[0] - 0.05 or r[1] < nr[1] - 0.05
+                          or r[2] > nr[2] + 0.05 or r[3] > nr[3] + 0.05):
+                bad.append("文字出框")
+            if r[0] < 0 or r[1] < 0 or r[2] > self.w or r[3] > self.h:
+                bad.append("文字超出画布")
+        bad += ["文字互压" for i, (r1, _) in enumerate(self.texts)
+                if any(_rect_hit(r1, r2) for r2, _ in self.texts[i + 1:])]
+        bad += [f"连线 {k} 穿过节点 {nk}" for k, segs in self.edges.items() for nk, nr in self.nodes.items()
+                if any(_seg_rect_hit(p, q, nr) for p, q in segs)]
+        bad += [f"标签 {lk} 压到节点 {nk}" for lk, lr in self.labels.items() for nk, nr in self.nodes.items()
+                if _rect_hit(lr, nr)]
+        pad = (lambda r: (r[0] - _LABEL_CLEAR_CM, r[1] - _LABEL_CLEAR_CM,
+                          r[2] + _LABEL_CLEAR_CM, r[3] + _LABEL_CLEAR_CM))
+        bad += [f"标签 {lk} 压到连线 {k}" for lk, lr in self.labels.items() for k, segs in self.edges.items()
+                if k != lk and any(_seg_rect_hit(p, q, pad(lr)) for p, q in segs)]
+        bad += [f"标签 {lk} 压到箭头 {k}" for lk, lr in self.labels.items() for k, hb in self.heads.items()
+                if k != lk and _rect_hit(pad(lr), hb)]
+        renderer = self.fig.canvas.get_renderer()
+        inv = self.ax.transData.inverted()
+        for t, r in self.drawn:
+            x0, y0, x1, y1 = t.get_window_extent(renderer).extents
+            (xa, ya), (xb, yb) = inv.transform([(x0, y0), (x1, y1)])
+            m = (min(xa, xb), min(ya, yb), max(xa, xb), max(ya, yb))
+            if m[0] < r[0] - 0.08 or m[1] < r[1] - 0.08 or m[2] > r[2] + 0.08 or m[3] > r[3] + 0.08:
+                bad.append("渲染出的文字与账面不符")
+        if bad:
+            _fit_fail(self.fig, kind, "；".join(bad[:3]))
+
+    def save(self, out: Path) -> None:
+        self.fig.savefig(out, dpi=_FIG_DPI)
+        import matplotlib.pyplot as plt
+        plt.close(self.fig)
+
+
+def _draw_title(plan, L: dict) -> None:
+    title_pt = _fig_pt()["title"]
+    if L["title"]:
+        s = "\n".join(L["title"])
+        th = _pt2cm(_measure_text(s, title_pt)[1])
+        plan.text(s, L["w"] / 2, L["h"] - L["margin"] - th / 2, title_pt)
+
+
+def _fit_fail(fig, kind: str, detail: str) -> None:
+    """排版对账没过：关图、退出码 2，话术把路指到真图阶梯下一档（对账未过＝套件的缺陷，
+    不是 spec 写错，不请模型改 spec）。"""
+    import matplotlib.pyplot as plt
+    plt.close(fig)
+    die(f"{kind}排版对账未过：{detail}\n"
+        "这是套件出图的缺陷、不是 spec 写错——这张图改走真图阶梯下一档"
+        "（手写网页截图，或表格表达），收尾说明里带一句", 2)
 
 
 def _render_gantt(spec: dict, out: Path) -> dict:
@@ -2865,44 +3437,66 @@ def _render_gantt(spec: dict, out: Path) -> dict:
 
 
 def _render_layered(spec: dict, out: Path) -> dict:
-    import matplotlib.pyplot as plt
-    from matplotlib.patches import FancyBboxPatch
-
-    layers = spec.get("layers", [])
-    if not layers:
+    """分层图：层名一列、条目一排等宽；条目文字装不下就折行，不截断。"""
+    if not spec.get("layers"):
         die("layered spec 缺 layers", 2)
-    n = len(layers)
-    fig, ax = _fig_new(n * 1.1 + 0.3, "分层图")
-    ax.axis("off")
-    ax.set_xlim(0, 10)
-    ax.set_ylim(0, n * 1.1 + 0.3)
+    pt = _fig_pt()
+    node_pt = pt["node"]
+    texts = [str(x) for layer in spec.get("layers") or [] for x in layer.get("items") or []]
+    b_hi = max((_pt2cm(_measure_text(t, node_pt)[0]) for t in texts), default=0.0)
+    L = _layered_layout(spec, _pick_budget(lambda b: _layered_layout(spec, b)["w"], b_hi))
+    plan, k = _open_plan(L, "分层图")
+    _draw_title(plan, L)
+    m, w, em = L["margin"], L["w"], _pt2cm(node_pt)
     shades = ["#d9d9d9", "#c4c4c4", "#adadad", "#969696"]
-    for li, layer in enumerate(layers):
-        y0 = (n * 1.1 + 0.3) - (li + 1) * 1.1 + 0.1
-        ax.add_patch(FancyBboxPatch((0.3, y0), 9.4, 0.9,
-                                    boxstyle="round,pad=0.02",
-                                    facecolor=shades[min(li, 3)], edgecolor="#595959"))
-        ax.text(0.65, y0 + 0.45, str(layer.get("name", "")), ha="left", va="center",
-                fontsize=_fig_pt()["lane"], fontweight="bold")
-        items = [str(x) for x in layer.get("items", [])]
-        if items:
-            w = 7.4 / len(items)  # items 区落在色带内（0.3–9.7，标签占左侧 2.1）
-            for ii, it in enumerate(items):
-                x0 = 2.1 + ii * w
-                ax.add_patch(FancyBboxPatch((x0 + 0.06, y0 + 0.18), w - 0.12, 0.54,
-                                            boxstyle="round,pad=0.02",
-                                            facecolor="white", edgecolor="#7f7f7f"))
-                ax.text(x0 + w / 2, y0 + 0.45, it, ha="center", va="center",
-                        fontsize=_fig_pt()["node"])
-        if li < n - 1:
-            ax.annotate("", xy=(5, y0 - 0.18), xytext=(5, y0 - 0.02),
-                        arrowprops=dict(arrowstyle="-|>", color="#595959", lw=1.2))
-    if spec.get("title"):
-        ax.set_title(spec["title"], fontsize=_fig_pt()["title"])
-    fig.tight_layout()
-    fig.savefig(out)
-    plt.close(fig)
-    return {"node": _fig_pt()["node"]}
+    y = L["h"] - L["top"]
+    for i, layer in enumerate(spec["layers"]):
+        bh = L["band_h"][i]
+        plan.deco(m, y - bh, w - 2 * m, bh, shades[min(i, 3)])
+        plan.text("\n".join(L["names"][i][0]), m + L["band_px"], y - bh / 2, pt["lane"], bold=True, ha="left")
+        x = m + L["band_px"] + L["name_col"] + L["name_gap"]
+        for j, lines in enumerate(L["items"][i]):
+            ww, hh = _text_box(lines, node_pt, L["pad_x"], L["pad_y"])
+            plan.block(f"item:{i}:{j}", x + ww / 2, y - bh / 2, lines, node_pt, L["pad_x"], L["pad_y"],
+                       ec="#7f7f7f")
+            x += ww + L["gap_x"]
+        y -= bh
+        if i < len(spec["layers"]) - 1:
+            plan.edge(str(i), [(w / 2, y), (w / 2, y - L["arrow_gap"])])
+            y -= L["arrow_gap"]
+    plan.finish("分层图")
+    plan.save(out)
+    return {"node": node_pt, "font_pt": round(node_pt * k, 1), "scaled": round(k, 3) if k < 1 else None}
+
+
+def _layered_layout(spec: dict, budget: float) -> dict:
+    """分层图排版（只算不画）：层名一列、条目一排等宽；条目文字装不下预算宽就折行，
+    一层里行数最多的条目定这层色带的高度。"""
+    pt = _fig_pt()
+    em = _pt2cm(pt["node"])
+    pad_x, pad_y, gap_x = 0.55 * em, 0.4 * em, 0.6 * em
+    band_px, band_py, name_gap, arrow_gap, margin = 0.7 * em, 0.6 * em, 1.3 * em, 2.0 * em, 1.0 * em
+    layers = spec.get("layers") or []
+    names, items = [], []
+    for layer in layers:
+        nl = _fit_lines(str(layer.get("name", "")), pt["lane"], budget, 2, bold=True)
+        names.append((nl, _text_box(nl, pt["lane"], 0, 0, bold=True)))
+        items.append([_fit_lines(str(x), pt["node"], budget) for x in layer.get("items") or []])
+    name_col = max((n[1][0] for n in names), default=0.0)
+    item_w = [max((_text_box(l, pt["node"], pad_x, pad_y)[0] for l in its), default=0.0) for its in items]
+    area = max((len(its) * item_w[i] + gap_x * max(len(its) - 1, 0) for i, its in enumerate(items)),
+               default=0.0)
+    w = max(margin * 2 + band_px * 2 + name_col + (name_gap + area if area else 0.0), 6.0)
+    title = _title_lines(spec, pt["title"], w - 2 * margin)
+    top = margin + _pt2cm(_measure_text("\n".join(title), pt["title"])[1]) if title else 0.0
+    band_h = []
+    for i, its in enumerate(items):
+        hh = max([names[i][1][1]] + [_text_box(l, pt["node"], pad_x, pad_y)[1] for l in its])
+        band_h.append(hh + 2 * band_py)
+    h = top + sum(band_h) + arrow_gap * max(len(layers) - 1, 0) + margin
+    return dict(w=w, h=h, top=top, title=title, names=names, items=items, band_h=band_h,
+                pad_x=pad_x, pad_y=pad_y, gap_x=gap_x, band_px=band_px, name_col=name_col,
+                name_gap=name_gap, arrow_gap=arrow_gap, margin=margin)
 
 
 # ---- 统一 spec：nodes/edges/lanes（模型只填类型与内容，无样式字段；工具由脚本查表选）
@@ -3019,178 +3613,569 @@ def _depths(spec: dict) -> dict:
     return depth
 
 
-def _clip_label(s: str, limit: int = 9) -> str:
-    s = str(s)
-    return s if len(s) <= limit else s[:limit - 1] + "…"
+def _flow_rows(spec: dict) -> tuple:
+    by_id = _nodes_by_id(spec, "流程")
+    depth = _depths(spec)
+    rows: dict = {}
+    for nid, d in depth.items():
+        rows.setdefault(d, []).append(nid)
+    edges = [(str(e.get("from")), str(e.get("to")), str(e.get("label") or "")) for e in spec.get("edges") or []]
+    return by_id, depth, rows, edges
+
+
+def _flow_order(rows: dict, depth: dict, edges: list) -> dict:
+    """同层节点的左右次序：重心法上下扫几遍（按前后驱的平均位置排），取连线交叉最少的那一轮；
+    平局保持 spec 里的先后——判断框两条出线的左右不乱跳。"""
+    ds = sorted(rows)
+    cur = {d: list(rows[d]) for d in ds}
+    pred, succ = {}, {}
+    for a, b, _ in edges:
+        if a != b:
+            pred.setdefault(b, []).append(a)
+            succ.setdefault(a, []).append(b)
+
+    def crossings(order):
+        idx = {d: {n: i for i, n in enumerate(order[d])} for d in ds}
+        n = 0
+        for d in ds[:-1]:
+            es = [(a, b) for a, b, _ in edges if depth[a] == d and depth[b] == d + 1]
+            for i, (a1, b1) in enumerate(es):
+                for a2, b2 in es[i + 1:]:
+                    if (idx[d][a1] - idx[d][a2]) * (idx[d + 1][b1] - idx[d + 1][b2]) < 0:
+                        n += 1
+        return n
+
+    best = (crossings(cur), {d: list(v) for d, v in cur.items()})
+    for _ in range(3):
+        for down in (True, False):   # 自上而下按前驱排，自下而上按后继排
+            seq = ds[1:] if down else list(reversed(ds[:-1]))
+            nb = pred if down else succ
+            for d in seq:
+                ref = d - 1 if down else d + 1
+                ridx = {n: i for i, n in enumerate(cur[ref])}
+                cidx = {n: i for i, n in enumerate(cur[d])}
+
+                def key(n):
+                    ns = [ridx[x] for x in nb.get(n, []) if x in ridx]
+                    return (sum(ns) / len(ns) if ns else cidx[n] + 0.5, cidx[n])
+                cur[d].sort(key=key)
+            c = crossings(cur)
+            if c < best[0]:
+                best = (c, {d: list(v) for d, v in cur.items()})
+    return best[1]
+
+
+def _flow_layout(spec: dict, budget: float) -> dict:
+    """流程降级版排版（只算不画）：纵向分层（最长链定层、同层横排、重心法定左右）；相邻层的
+    连线走直线，跨层与回边走两侧的外侧通道（各占一条轨道，不穿节点）。"""
+    pt = _fig_pt()
+    node_pt, tick_pt = pt["node"], pt["tick"]
+    em = _pt2cm(node_pt)
+    pad_x, pad_y, gap_x = 0.55 * em, 0.4 * em, 0.9 * em
+    lh = _label_size("字", tick_pt)[1]
+    row_gap = lh + 1.3 * em                 # 层间通道：放得下骑在连线上的标签
+    row_gap_wide = 2.6 * lh                 # 里有外侧通道横线的通道：上下两层标签叠得下（绕行线的在上、直线连线的让到下）
+    margin, gutter_base, gutter_track, loop_w = 0.9 * em, 1.1 * em, 0.8 * em, 1.8 * em
+    by_id, depth, rows, edges = _flow_rows(spec)
+    order = _flow_order(rows, depth, edges)
+    ds = sorted(order)
+    lines = {nid: _fit_lines(str(by_id[nid].get("label", "")), node_pt, budget) for nid in by_id}
+    size = {nid: _text_box(lines[nid], node_pt, pad_x, pad_y) for nid in by_id}
+    loops = {a for a, b, _ in edges if a == b}
+    loop_w = max([loop_w] + [_loop_need([lab for x, _, lab in edges if x == n], tick_pt, em) for n in loops])
+    slot = {nid: size[nid][0] + (loop_w if nid in loops else 0.0) for nid in by_id}
+    # 同一行里双向相连的两个相邻节点：两条平行线各带一个标签，节点之间要留得下最宽的那个标签
+    same = [{a, b} for a, b, _ in edges if a != b and depth[a] == depth[b]]
+    pair_gap = {}
+    for d in ds:
+        for x, y in zip(order[d], order[d][1:]):
+            if {x, y} in same:
+                wl = max((_label_size(lab, tick_pt)[0] for a, b, lab in edges if {a, b} == {x, y}), default=0.0)
+                pair_gap[(x, y)] = max(gap_x, wl + 1.0 * em)
+    row_w = {d: sum(slot[n] for n in order[d]) + sum(pair_gap.get((x, y), gap_x) for x, y in zip(order[d], order[d][1:]))
+             for d in ds}
+    row_h = {d: max(size[n][1] for n in order[d]) for d in ds}
+    inner = max(row_w.values())
+    pre = {}                       # 先按零外侧通道摆一遍，只为判断每条绕行线走左边还是右边
+    for d in ds:
+        x = (inner - row_w[d]) / 2
+        for j, n in enumerate(order[d]):
+            pre[n] = x + slot[n] / 2
+            x += slot[n] + pair_gap.get((n, order[d][j + 1]), gap_x) if j + 1 < len(order[d]) else slot[n]
+    side, track, cnt = {}, {}, {"L": 0, "R": 0}
+    mid = inner / 2
+    for i, (a, b, _) in enumerate(edges):
+        if a == b or depth[b] == depth[a] + 1:
+            continue
+        back = depth[b] < depth[a]
+        left = pre[a] < mid - 1e-9 or (abs(pre[a] - mid) <= 1e-9 and (pre[b] < mid - 1e-9
+                                                                     or (abs(pre[b] - mid) <= 1e-9 and back)))
+        side[i] = "L" if left else "R"
+        track[i] = cnt[side[i]]
+        cnt[side[i]] += 1
+    # 挂在节点顶边／底边上的连线（出与进合在一起排）：各排各的话去程的入线与回程的出线会叠在正中
+    tlines, blines = {}, {}
+    other = {i: (b if depth[b] > depth[a] else a) for i, (a, b, _) in enumerate(edges)}   # 对端节点
+    for i, (a, b, _) in enumerate(edges):
+        if a == b or depth[b] == depth[a]:
+            continue
+        if depth[b] > depth[a]:
+            blines.setdefault(a, []).append(i)
+            tlines.setdefault(b, []).append(i)
+        else:
+            tlines.setdefault(a, []).append(i)
+            blines.setdefault(b, []).append(i)
+    pre_xy = {n: (x, 0.0) for n, x in pre.items()}      # 分配函数按对端的横坐标排序（这里只算得出横坐标）
+    ob, ot = _edge_offsets(blines, size, pre_xy, other, em), _edge_offsets(tlines, size, pre_xy, other, em)
+    # 外侧通道横走的那一段要放得下自己的标签：标签在通道轨道与「同一节点同一条边上离通道最近的那条
+    # 邻线」之间，这段距离不够的那一截加到这一侧通道的宽度上；有横线的层间通道加宽——绕行线的标签
+    # 贴着通道上沿、直线连线的标签让到下沿，两层叠得下
+    run_need, chan = {"L": 0.0, "R": 0.0}, set()
+    for i, (a, b, lab) in enumerate(edges):
+        if i not in side:
+            continue
+        if depth[b] < depth[a]:
+            chan.update((depth[a] - 1, depth[b]))
+        else:
+            chan.update((depth[a], depth[b] - 1))
+        if lab:
+            k, sd = track[i], side[i]
+            grp, offs = (tlines, ot) if depth[b] < depth[a] else (blines, ob)   # 回边从出发行顶边出，跨层跳线从底边出
+            sib = [offs[j] for j in grp.get(a, []) if j != i]
+            near = (min(sib) if sd == "L" else max(sib)) if sib else offs[i]
+            have = (pre[a] + near + (cnt[sd] - k - 0.5) * gutter_track if sd == "L"
+                    else (inner - pre[a]) - near + gutter_base + (k + 0.5) * gutter_track)
+            run_need[sd] = max(run_need[sd], _label_size(lab, tick_pt)[0] + 2 * _LABEL_CLEAR_CM
+                               + _HEAD_HALF_CM + 0.5 * em - have)
+    gut = {s: margin + (gutter_base + cnt[s] * gutter_track + max(run_need[s], 0.0) if cnt[s] else 0.0)
+           for s in "LR"}
+    gap_of = {d: (max(row_gap, row_gap_wide) if d in chan else row_gap) for d in range(len(ds) - 1)}
+    w = gut["L"] + inner + gut["R"]
+    title = _title_lines(spec, pt["title"], w - 2 * margin)
+    top = margin + _pt2cm(_measure_text("\n".join(title), pt["title"])[1]) if title else 0.0
+    h = top + sum(row_h.values()) + sum(gap_of.values()) + margin
+    row_y, y = {}, h - top
+    for d in ds:                   # 自上而下排层；(下沿, 上沿)
+        y -= row_h[d]
+        row_y[d] = (y, y + row_h[d])
+        y -= gap_of.get(d, 0.0)
+    pos = {}
+    for d in ds:
+        x = gut["L"] + (inner - row_w[d]) / 2
+        for j, n in enumerate(order[d]):
+            pos[n] = (x + size[n][0] / 2, (row_y[d][0] + row_y[d][1]) / 2)
+            x += slot[n] + pair_gap.get((n, order[d][j + 1]), gap_x) if j + 1 < len(order[d]) else slot[n]
+    track_x = {i: (margin + gutter_base + (track[i] + 0.5) * gutter_track if s == "L"
+                   else gut["L"] + inner + gutter_base + (track[i] + 0.5) * gutter_track)
+               for i, s in side.items()}
+    return dict(w=w, h=h, top=top, title=title, pos=pos, size=size, lines=lines, row_y=row_y,
+                track_x=track_x, side=side, pad_x=pad_x, pad_y=pad_y, margin=margin, gap_of=gap_of,
+                tlines=tlines, blines=blines, ob=ob, ot=ot,
+                # 层间通道里横走的线各走各的轨道（按离所属那一行底边/顶边的距离占通道宽的比例）：
+                # 从这一行底边往下出去的、从下面回来进这一行底边的、从这一行顶边往上出去的、从上面下来进这一行顶边的
+                y_out_below=lambda d: row_y[d][0] - 0.22 * gap_of[d],
+                y_in_below=lambda d: row_y[d][0] - 0.34 * gap_of[d],
+                y_out_above=lambda d: row_y[d][1] + 0.22 * gap_of[d - 1],
+                y_in_above=lambda d: row_y[d][1] + 0.34 * gap_of[d - 1])
+
+
+def _edge_offsets(groups: dict, size: dict, pos: dict, other: dict, em: float) -> dict:
+    """同一个节点的多条出线（或入线）在框边的中间段均匀分布——两条线进同一个框时箭头不叠成
+    一团。返回 边序号 → 相对框中心线的偏移。"""
+    out = {}
+    for nid, lst in groups.items():
+        lst = sorted(lst, key=lambda e: pos[other[e]][0])
+        step = min(1.2 * em, size[nid][0] * 0.6 / max(len(lst) - 1, 1))
+        out.update({e: (j - (len(lst) - 1) / 2) * step for j, e in enumerate(lst)})
+    return out
 
 
 def _render_flow_mpl(spec: dict, out: Path) -> dict:
-    """流程简版（mermaid 不可用时的回落）：纵向分层（最长链定层、同层横排），不排复杂交叉边。"""
-    import matplotlib.pyplot as plt
-    from matplotlib.patches import FancyBboxPatch
+    """流程降级版（mermaid 不可用时的回落）：纵向分层，相邻层直线相连，跨层与回边走两侧的
+    外侧通道；文字完整、对账过了才出图。"""
+    pt = _fig_pt()
+    node_pt, tick_pt = pt["node"], pt["tick"]
+    em = _pt2cm(node_pt)
+    by_id, depth, rows, edges = _flow_rows(spec)
+    b_hi = max((_pt2cm(_measure_text(str(n.get("label", "")), node_pt)[0]) for n in by_id.values()),
+               default=0.0)
+    L = _flow_layout(spec, _pick_budget(lambda b: _flow_layout(spec, b)["w"], b_hi))
+    plan, k = _open_plan(L, "流程图")
+    _draw_title(plan, L)
+    for nid, (cx, cy) in L["pos"].items():
+        plan.block("n:" + nid, cx, cy, L["lines"][nid], node_pt, L["pad_x"], L["pad_y"],
+                   fill="#f2f2f2" if by_id[nid].get("type") == "decision" else "#ffffff")
+    rect = plan.nodes
+    size = L["size"]
+    twin = _twin_offsets([(a, b) for a, b, _ in edges], {nid: _mid(rect["n:" + nid]) for nid in by_id}, 0.8 * em)
+    tlines, blines, ob, ot = L["tlines"], L["blines"], L["ob"], L["ot"]
+    geo = {}
+    for i, (a, b, lab) in enumerate(edges):
+        na, nb = rect["n:" + a], rect["n:" + b]
+        key = str(i)
+        how = "gutter"
+        pts = None
+        if a == b:
+            pts, how = _loop_pts(na, em), "loop"
+        elif depth[b] == depth[a] + 1:
+            pts = [(na[0] + size[a][0] / 2 + ob[i], na[1]), (nb[0] + size[b][0] / 2 + ot[i], nb[3])]
+            how = "line"
+        elif depth[b] == depth[a]:
+            # 同一行里相邻的两个节点（双向相连的居多）：平行双线直连；被挡（中间隔着别的节点）再走外侧通道
+            ca, cb = _mid(na), _mid(nb)
+            off = twin.get(i)
+            cand = _twin_line(na, nb, ca, cb, off) if off else [_toward(na, cb), _toward(nb, ca)]
+            if cand and plan.edge_ok(cand):
+                pts, how = cand, "line"
+        if pts is None:                    # 外侧通道：跨层的跳线与回边，左右各占一条轨道，不穿节点
+            xt = L["track_x"][i]
+            if depth[b] > depth[a]:        # 往下跨层：从底边出、进顶边
+                p = (na[0] + size[a][0] / 2 + ob[i], na[1])
+                q = (nb[0] + size[b][0] / 2 + ot[i], nb[3])
+                y1, y2 = L["y_out_below"](depth[a]), L["y_in_above"](depth[b])
+            else:                          # 回边（或同层被挡）：从顶边出、进底边
+                p = (na[0] + size[a][0] / 2 + ot[i], na[3])
+                q = (nb[0] + size[b][0] / 2 + ob[i], nb[1])
+                y1, y2 = L["y_out_above"](depth[a]), L["y_in_below"](depth[b])
+            cy_b = (nb[1] + nb[3]) / 2
+            side_in = (nb[2] if L["side"][i] == "R" else nb[0], cy_b)      # 从外侧通道那一侧的边进
+            cands = [[p, (p[0], y1), (xt, y1), (xt, cy_b), side_in],       # 先试从侧面进（上方留给直线连线的标签）
+                     [p, (p[0], y1), (xt, y1), (xt, y2), (q[0], y2), q]]   # 被挡再从顶边/底边进
+            pts = next((c for c in cands if plan.edge_ok(c)), None)
+        if pts is None or not plan.edge(key, pts):      # 各类走法在这里一并落笔（漏画＝静默丢连线）
+            _fit_fail(plan.fig, "流程图", f"连线 {a}→{b} 绕不开节点")
+        geo[key] = (how, pts)
+    drawn = 0
+    # 绕行线（外侧通道、自环）的标签先落位——它能去的地方少；直线连线的标签候选多，让它让位
+    lab_order = sorted((i for i, (a, b, lab) in enumerate(edges) if lab),
+                       key=lambda i: 0 if geo[str(i)][0] != "line" else 1)
+    for i in lab_order:
+        a, b, lab = edges[i]
+        key = str(i)
+        how, pts = geo[key]
+        lw, lh = _label_size(lab, tick_pt)
+        if how == "line":
+            cands = _line_label_cands(pts[0], pts[1], lw, lh, em)
+        elif how == "loop":
+            cands = _loop_label_cands(pts, lw, lh, rect["n:" + a], em)
+        else:
+            p, y1, xt = pts[0], pts[1][1], pts[2][0]
+            sgn = 1.0 if xt > p[0] else -1.0      # 通道在出发点的哪一侧
+            dy = 1.0 if y1 > p[1] else -1.0      # 从顶边出的（回边）标签往上让，从底边出的往下让
+            away = lh / 2 + 0.15 * em
+            x_side = p[0] + sgn * (size[a][0] / 2 + 0.4 * em + lw / 2)
+            # 骑在横走的那一段上：可用范围＝通道轨道之外，到同一节点同一条边上离通道最近的那条邻线之前
+            offs, grp = (ot, tlines) if depth[b] < depth[a] else (ob, blines)
+            sib = [offs[j] for j in grp.get(a, []) if j != i]
+            near_x = p[0] + ((min(sib) if sgn > 0 else max(sib)) - offs[i] if sib else 0.0)
+            x0 = xt + sgn * (_LABEL_CLEAR_CM + lw / 2 + 0.06)
+            x1 = near_x - sgn * ((_LABEL_CLEAR_CM + _HEAD_HALF_CM + lw / 2 + 0.06) if sib else 0.0)
+            room = max(0.0, (x1 - x0) * sgn)
+            ride = [(x0 + sgn * room * t, y1) for t in (0.5, 0.25, 0.75, 0.0, 1.0)]
+            cands = ride + [(x_side, y1 + dy * away), (x_side, y1 - dy * away), (x_side, y1)]
+            cands += [(x, y1 + s_ * away) for x in (ride[0][0], ride[1][0]) for s_ in (dy, -dy)]
+            if len(pts) == 6:                   # 从顶边/底边进的走法：到达端那条横线上也可以放
+                x2 = (xt + pts[5][0]) / 2
+                cands += [(x2, pts[4][1])] + [(x, pts[4][1] + s_ * away) for x in (x2, ride[0][0]) for s_ in (1, -1)]
+            last, end = pts[-2], pts[-1]        # 末段：从侧面进的是横线，从顶/底边进的是竖短线
+            if abs(last[1] - end[1]) > 1e-9 and abs(last[0] - end[0]) > 1e-9:
+                mid = (last[0] + end[0]) / 2
+                cands += [(mid, last[1] + s_ * away) for s_ in (1, -1)] + [(mid, last[1])]
+        if not plan.label(key, lab, tick_pt, cands):
+            _fit_fail(plan.fig, "流程图", f"连线 {a}→{b} 的标签「{lab}」找不到不压字的位置")
+        drawn += 1
+    plan.finish("流程图")
+    plan.save(out)
+    return {"node": node_pt, "font_pt": round(node_pt * k, 1), "edge_labels": drawn,
+            "scaled": round(k, 3) if k < 1 else None}
 
-    by_id = _nodes_by_id(spec, "流程")
-    depth = _depths(spec)
-    layers: dict = {}
-    for nid, d in sorted(depth.items(), key=lambda kv: int(kv[1])):
-        layers.setdefault(d, []).append(nid)
-    nl = len(layers)
-    if nl > 10:
-        die(f"流程 spec 有 {nl} 层，纸上放不下——拆成两张分图", 2)
-    fig, ax = _fig_new(nl * 0.62 + 0.3, "流程图")
-    ax.axis("off")
-    W, H = 10.0, nl * 0.62 + 0.3
-    ax.set_xlim(0, W)
-    ax.set_ylim(0, H)
-    pos: dict = {}
-    for d, ids in layers.items():
-        y = H - (d + 0.5) * 0.62
-        n = len(ids)
-        for i, nid in enumerate(ids):
-            x = W / n * (i + 0.5)
-            pos[nid] = (x, y)
-            ax.add_patch(FancyBboxPatch((x - min(2.2, W / n - 0.15) / 2, y - 0.19),
-                                        min(2.2, W / n - 0.15), 0.38,
-                                        boxstyle="round,pad=0.02",
-                                        facecolor="#ffffff", edgecolor="#333333"))
-            ax.text(x, y, _clip_label(str(by_id[nid].get("label", ""))),
-                    ha="center", va="center", fontsize=_fig_pt()["node"])
-    for e in spec.get("edges") or []:
-        a, b = pos[str(e.get("from"))], pos[str(e.get("to"))]
-        dy = b[1] - a[1]
-        if abs(dy) < 1e-9:  # 同层：框缘水平相连
-            ax.annotate("", xy=(b[0] - 1.15, b[1]), xytext=(a[0] + 1.15, a[1]),
-                        arrowprops=dict(arrowstyle="-|>", color="#333333", lw=1.0))
-        else:  # 跨层：出发端走框底/框顶，进入端走对方的框顶/框底——不穿框
-            ya = a[1] - 0.19 if dy < 0 else a[1] + 0.19
-            yb = b[1] + 0.19 if dy < 0 else b[1] - 0.19
-            ax.annotate("", xy=(b[0], yb), xytext=(a[0], ya),
-                        arrowprops=dict(arrowstyle="-|>", color="#333333", lw=1.0))
-        if e.get("label"):
-            # 白底压线——降级简版的边标签直接印在线上会被穿线压字（WorkBuddy 真机：
-            # 降级版流程图「退回线和标签压线」，E117b 钉 edge_labels 契约）
-            ax.text((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, _clip_label(str(e["label"]), 6),
-                    ha="center", va="center", fontsize=_fig_pt()["tick"], color="#333333",
-                    bbox=dict(facecolor="white", edgecolor="none", pad=1.5))
-    drawn = sum(1 for e in spec.get("edges") or [] if e.get("label"))
-    if spec.get("title"):
-        ax.set_title(spec["title"], fontsize=_fig_pt()["title"])
-    fig.tight_layout()
-    fig.savefig(out)
-    plt.close(fig)
-    return {"node": _fig_pt()["node"], "edge_labels": drawn}
+
+def _loop_need(labels: list, tick_pt: float, em: float) -> float:
+    """节点右侧要给自环留的宽（厘米）：环本身 1.3 字宽，标签在环的竖线右侧，两边各留 0.3 字宽。"""
+    return 1.3 * em + 0.6 * em + max((_label_size(x, tick_pt)[0] for x in labels), default=0.0)
 
 
-def _render_swimlane(spec: dict, out: Path) -> dict:
-    """泳道图（横带形态，东证附图册那类）：行=角色道，列=拓扑层；v1 没有阶段表头。"""
-    import matplotlib.pyplot as plt
-    from matplotlib.patches import FancyBboxPatch
+def _mid(r) -> tuple:
+    return ((r[0] + r[2]) / 2, (r[1] + r[3]) / 2)
 
+
+def _twin_offsets(pairs: list, centers: dict, d: float) -> dict:
+    """双向相连的两个节点（a→b 与 b→a 都有）：两条连线各往自己行进方向的左侧让 d、平行画——
+    叠在同一条线上就是一支线两个头，谁指谁读不出，回程的标签也无处安放。返回 边序号 → (dx, dy)。"""
+    has = set(pairs)
+    out = {}
+    for i, (a, b) in enumerate(pairs):
+        if a == b or (b, a) not in has:
+            continue
+        dx, dy = centers[b][0] - centers[a][0], centers[b][1] - centers[a][1]
+        n = math.hypot(dx, dy) or 1.0
+        out[i] = (-dy / n * d, dx / n * d)
+    return out
+
+
+def _loop_pts(r, em) -> list:
+    """自环的折线：贴着节点右侧的上半段画一个「]」形的环（右出、右进）。不占节点正中的高度——
+    从正中出入的别的连线不会从环里穿出去；环的上沿略高出节点顶（在道内留白里）。"""
+    h = r[3] - r[1]
+    half = max(0.15 * h, 0.3 * em)
+    cy = (r[1] + r[3]) / 2 + 0.6 * h
+    x1, x2 = r[2], r[2] + 1.3 * em
+    return [(x1, cy + half), (x2, cy + half), (x2, cy - half), (x1, cy - half)]
+
+
+def _loop_label_cands(pts, lw, lh, node_r, em) -> list:
+    """自环标签的候选中心：先放环的竖线右侧（与环同高），再放环的上方、下方——横坐标至少
+    离开节点右边缘 0.25 字宽，节点再高也压不回去。"""
+    xr = pts[1][0] + lw / 2 + 0.3 * em
+    x_clear = max(pts[1][0], node_r[2] + 0.25 * em + lw / 2)
+    ymid = (pts[0][1] + pts[3][1]) / 2
+    return [(xr, ymid), (x_clear, pts[0][1] + lh / 2 + 0.25 * em), (x_clear, pts[3][1] - lh / 2 - 0.25 * em),
+            (xr, pts[0][1] + lh / 2 + 0.1 * em), (xr, pts[3][1] - lh / 2 - 0.1 * em)]
+
+
+def _toward(r, t):
+    """矩形框边上朝 t 点的那个点（连线从这里出、到这里进）。"""
+    cx, cy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
+    dx, dy = t[0] - cx, t[1] - cy
+    if dx == 0 and dy == 0:
+        return (cx, r[3])
+    s = min((r[2] - r[0]) / 2 / abs(dx) if dx else 1e9, (r[3] - r[1]) / 2 / abs(dy) if dy else 1e9)
+    return (cx + dx * s, cy + dy * s)
+
+
+def _swimlane_layout(spec: dict, budget: float) -> dict:
+    """泳道排版（只算不画）：行＝角色道、列＝拓扑层；列宽随该列最宽的节点走，同一道同一列的
+    节点竖着摞；道内上下留白要放得下连线标签。"""
+    pt = _fig_pt()
+    node_pt, lane_pt, tick_pt = pt["node"], pt["lane"], pt["tick"]
+    em = _pt2cm(node_pt)
+    pad_x, pad_y, gap_x, gap_y = 0.45 * em, 0.4 * em, 1.2 * em, 0.5 * em
+    margin, loop_w = 0.6 * em, 1.6 * em
+    has_lab = any(e.get("label") for e in spec.get("edges") or [])
+    lane_pad = (_label_size("字", tick_pt)[1] + 0.55 * em) if has_lab else 0.95 * em
     lanes = [str(x) for x in spec.get("lanes") or []]
     by_id = _nodes_by_id(spec, "泳道")
     depth = _depths(spec)
-    nl = max(depth.values()) + 1
-    if nl > 8:
-        die(f"泳道 spec 有 {nl} 列，纸上放不下——拆成两张分图", 2)
-    H = len(lanes) * 0.5 + 0.25
-    fig, ax = _fig_new(H, "泳道图")
-    ax.axis("off")
-    W = 10.0
-    ax.set_xlim(0, W)
-    ax.set_ylim(0, H)
-    lane_y = {name: H - (i + 0.5) * 0.5 for i, name in enumerate(lanes)}
-    for i, name in enumerate(lanes):  # 行底交替浅灰 + 左侧角色列
-        y0 = H - (i + 1) * 0.5
-        if i % 2 == 0:
-            ax.add_patch(plt.Rectangle((0, y0), W, 0.5, facecolor="#f2f2f2", edgecolor="none"))
-        ax.add_patch(plt.Rectangle((0, y0), 1.3, 0.5, facecolor="#d9d9d9",
-                                   edgecolor="#595959", lw=0.8))
-        ax.text(0.65, y0 + 0.25, _clip_label(name, 6), ha="center", va="center",
-                fontsize=_fig_pt()["lane"], fontweight="bold")
-    col_w = (W - 1.4) / nl
-    pos: dict = {}
-    for nid, n in by_id.items():
-        d = depth[nid]
-        x = 1.4 + col_w * (d + 0.5)
-        y = lane_y[str(n.get("lane"))]
-        pos[nid] = (x, y)
-        w = min(col_w - 0.12, 1.9)
-        ax.add_patch(FancyBboxPatch((x - w / 2, y - 0.16), w, 0.32,
-                                    boxstyle="round,pad=0.02",
-                                    facecolor="#ffffff", edgecolor="#333333"))
-        ax.text(x, y, _clip_label(str(n.get("label", ""))),
-                ha="center", va="center", fontsize=_fig_pt()["node"])
+    lane_of = {name: i for i, name in enumerate(lanes)}
+    node_lane = {nid: lane_of[str(by_id[nid].get("lane"))] for nid in by_id}
+    loops = {str(e.get("from")) for e in spec.get("edges") or [] if str(e.get("from")) == str(e.get("to"))}
+    loop_w = max([loop_w] + [_loop_need([str(e.get("label") or "") for e in spec.get("edges") or []
+                                         if str(e.get("from")) == n and str(e.get("to")) == n], tick_pt, em)
+                             for n in loops])
+    lines = {nid: _fit_lines(str(by_id[nid].get("label", "")), node_pt, budget) for nid in by_id}
+    size = {nid: _text_box(lines[nid], node_pt, pad_x, pad_y) for nid in by_id}
+    names = {name: _fit_lines(name, lane_pt, min(max(budget, 5.5 * _pt2cm(lane_pt)), 8 * _pt2cm(lane_pt)),
+                              3, bold=True) for name in lanes}
+    name_wh = {name: _text_box(names[name], lane_pt, 0, 0, bold=True) for name in lanes}
+    lane_col = max((wh[0] for wh in name_wh.values()), default=0.0) + 1.5 * _pt2cm(lane_pt)   # 道名格留白比节点宽
+    cols = max(depth.values()) + 1
+    col_w = [0.0] * cols
+    for nid in by_id:
+        col_w[depth[nid]] = max(col_w[depth[nid]], size[nid][0] + (loop_w if nid in loops else 0.0))
+    col_x, x = [], margin + lane_col
+    for c in range(cols):
+        col_x.append(x)
+        x += col_w[c] + gap_x
+    w = x - gap_x + margin
+    stack: dict = {}                 # (道序号, 列序号) → 这一格里的节点（同一道同一层竖着摞）
+    for nid in by_id:
+        stack.setdefault((node_lane[nid], depth[nid]), []).append(nid)
+    lane_h = []
+    for i, name in enumerate(lanes):
+        hh = name_wh[name][1]
+        for c in range(cols):
+            ids = stack.get((i, c))
+            if ids:
+                hh = max(hh, sum(size[n][1] for n in ids) + gap_y * (len(ids) - 1))
+        lane_h.append(hh + 2 * lane_pad)
+    title = _title_lines(spec, pt["title"], w - 2 * margin)
+    top = margin + _pt2cm(_measure_text("\n".join(title), pt["title"])[1]) if title else 0.0
+    h = top + sum(lane_h) + margin
+    pos, lane_y = {}, []
+    y = h - top
+    for i in range(len(lanes)):
+        y -= lane_h[i]
+        lane_y.append((y, y + lane_h[i]))
+        for c in range(cols):
+            ids = stack.get((i, c))
+            if not ids:
+                continue
+            tot = sum(size[n][1] for n in ids) + gap_y * (len(ids) - 1)
+            cy = y + (lane_h[i] + tot) / 2
+            for n in ids:
+                cy -= size[n][1] / 2
+                # 带自环的节点靠列左放：给自环留的那块位置整个落在节点右侧
+                pos[n] = (col_x[c] + (size[n][0] / 2 if n in loops else col_w[c] / 2), cy)
+                cy -= size[n][1] / 2 + gap_y
+    return dict(w=w, h=h, top=top, title=title, pos=pos, size=size, lines=lines, lane_y=lane_y,
+                lane_col=lane_col, names=names, col_x=col_x, col_w=col_w, col=depth,
+                lane_of=node_lane, lane_pad=lane_pad, gap_x=gap_x, margin=margin, pad_x=pad_x, pad_y=pad_y)
+
+
+def _swim_detours(L: dict, a: str, b: str, ra, rb) -> list:
+    """泳道直连被挡时的绕行候选：从节点的上边或下边出到贴着道界的通道，横走，隔道时借列间
+    通道竖走，再进目标节点。哪条能用由 _Plan.edge 逐条对账。"""
+    lp, gx = L["lane_pad"], L["gap_x"]
+    la, lb = L["lane_of"][a], L["lane_of"][b]
+    xa, xb = (ra[0] + ra[2]) / 2, (rb[0] + rb[2]) / 2
+
+    def chan(lane, top):
+        y0, y1 = L["lane_y"][lane]
+        return y1 - 0.35 * lp if top else y0 + 0.35 * lp
+
+    def gaps(nid):
+        c = L["col"][nid]
+        xs = [L["col_x"][c] - gx / 2] if c > 0 else []
+        return xs + ([L["col_x"][c] + L["col_w"][c] + gx / 2] if c < len(L["col_x"]) - 1 else [])
+
+    out = []
+    for top_a in ((False, True) if la <= lb else (True, False)):   # 先试朝向对方的那一侧
+        top_b = top_a if la == lb else not top_a
+        y1, y2 = chan(la, top_a), chan(lb, top_b)
+        pa = (xa, ra[3] if top_a else ra[1])
+        pb = (xb, rb[3] if top_b else rb[1])
+        if la == lb:
+            out.append([pa, (xa, y1), (xb, y1), pb])
+        elif abs(la - lb) == 1 and top_a != top_b:
+            out.append([pa, (xa, y1), (xb, y1), (xb, y2), pb])
+        for xg in sorted(set(gaps(a) + gaps(b)), key=lambda x: abs(x - xb)):
+            out.append([pa, (xa, y1), (xg, y1), (xg, y2), (xb, y2), pb])
+    return out
+
+
+def _render_swimlane(spec: dict, out: Path) -> dict:
+    """泳道图（横带）：行＝角色道、列＝拓扑层；列宽随内容走，道名与节点名装不下就折行，不截断。"""
+    pt = _fig_pt()
+    node_pt, lane_pt, tick_pt = pt["node"], pt["lane"], pt["tick"]
+    em = _pt2cm(node_pt)
+    lanes = [str(x) for x in spec.get("lanes") or []]
+    by_id = _nodes_by_id(spec, "泳道")
+    b_hi = max((_pt2cm(_measure_text(str(n.get("label", "")), node_pt)[0]) for n in by_id.values()),
+               default=0.0)
+    L = _swimlane_layout(spec, _pick_budget(lambda b: _swimlane_layout(spec, b)["w"], b_hi))
+    plan, k = _open_plan(L, "泳道图")
+    _draw_title(plan, L)
+    m, w = L["margin"], L["w"]
+    for i, name in enumerate(lanes):
+        y0, y1 = L["lane_y"][i]
+        plan.deco(m, y0, w - 2 * m, y1 - y0, "#f2f2f2" if i % 2 == 0 else "#ffffff")
+        if i:
+            plan.rule(m, y1, w - m, y1)
+        plan.node(f"lane:{i}", m + L["lane_col"] / 2, (y0 + y1) / 2, L["lane_col"], y1 - y0,
+                  fill="#d9d9d9", ec="#595959", lw=0.8, rounded=False)
+        plan.text("\n".join(L["names"][name]), m + L["lane_col"] / 2, (y0 + y1) / 2, lane_pt,
+                 owner=f"lane:{i}", bold=True)
+    for nid, (cx, cy) in L["pos"].items():
+        plan.block("n:" + nid, cx, cy, L["lines"][nid], node_pt, L["pad_x"], L["pad_y"])
+    rect = plan.nodes
+    edges = [(str(e.get("from")), str(e.get("to")), str(e.get("label") or "")) for e in spec.get("edges") or []]
+    mids = {nid: _mid(rect["n:" + nid]) for nid in by_id}
+    twin = _twin_offsets([(a, b) for a, b, _ in edges], mids, 0.8 * em)
+    geo = {}
+    for i, (a, b, _) in enumerate(edges):
+        key = str(i)
+        ra, rb = rect["n:" + a], rect["n:" + b]
+        ca, cb = mids[a], mids[b]
+        if a == b:
+            pts = _loop_pts(ra, em)
+            how = "loop"
+        else:
+            off = twin.get(i)                       # 双向相连的两条线各让开一点、平行画
+            pts = (_twin_line(ra, rb, ca, cb, off) if off
+                   else [_toward(ra, cb), _toward(rb, ca)])
+            how = "line" if pts and plan.edge(key, pts) else None
+        if how is None:
+            for cand in _swim_detours(L, a, b, ra, rb):
+                if plan.edge(key, cand):
+                    pts, how = cand, "detour"
+                    break
+            if how is None:
+                _fit_fail(plan.fig, "泳道图", f"连线 {a}→{b} 绕不开节点")
+        geo[key] = (how, pts)
     drawn = 0
-    for e in spec.get("edges") or []:
-        a, b = pos[str(e.get("from"))], pos[str(e.get("to"))]
-        dy = b[1] - a[1]
-        if abs(dy) < 1e-9:  # 同道：框缘水平相连
-            w_half = min(col_w - 0.12, 1.9) / 2
-            ax.annotate("", xy=(b[0] - w_half, b[1]), xytext=(a[0] + w_half, a[1]),
-                        arrowprops=dict(arrowstyle="-|>", color="#333333", lw=1.0))
-        else:  # 跨道：出发端走框底/框顶，进入端走对方的框顶/框底
-            ya = a[1] - 0.16 if dy < 0 else a[1] + 0.16
-            yb = b[1] + 0.16 if dy < 0 else b[1] - 0.16
-            ax.annotate("", xy=(b[0], yb), xytext=(a[0], ya),
-                        arrowprops=dict(arrowstyle="-|>", color="#333333", lw=1.0))
-        if e.get("label"):
-            # 分支语义（接受/退回）必须能读——白底小字压线。真机教训：v1 漏画边标签，
-            # 判断框的分支语义丢失（WorkBuddy 视觉复核抓出，E129 钉 edge_labels 契约）
-            ax.text((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, _clip_label(str(e["label"]), 6),
-                    ha="center", va="center", fontsize=_fig_pt()["tick"], color="#333333",
-                    bbox=dict(facecolor="white", edgecolor="none", pad=1.5))
-            drawn += 1
-    if spec.get("title"):
-        ax.set_title(spec["title"], fontsize=_fig_pt()["title"])
-    fig.tight_layout()
-    fig.savefig(out)
-    plt.close(fig)
-    return {"node": _fig_pt()["node"], "edge_labels": drawn}
+    for i, (a, b, lab) in enumerate(edges):
+        if not lab:
+            continue
+        key = str(i)
+        how, pts = geo[key]
+        lw, lh = _label_size(lab, tick_pt)
+        if how == "line":
+            cands = _line_label_cands(pts[0], pts[1], lw, lh, em)
+        elif how == "loop":
+            cands = _loop_label_cands(pts, lw, lh, rect["n:" + a], em)
+        else:
+            cands = []
+            for p, q in ((pts[1], pts[2]), (pts[-3], pts[-2])):    # 出、进两段横走的线
+                cands += [(p[0] + (q[0] - p[0]) * t, p[1]) for t in (0.5, 0.3, 0.7)]
+                cands += [(p[0] + (q[0] - p[0]) * 0.5, p[1] + s * (lh / 2 + 0.55 * em)) for s in (1, -1)]
+        if not plan.label(key, lab, tick_pt, cands):
+            _fit_fail(plan.fig, "泳道图", f"连线 {a}→{b} 的标签「{lab}」找不到不压字的位置")
+        drawn += 1
+    plan.finish("泳道图")
+    plan.save(out)
+    return {"node": node_pt, "font_pt": round(node_pt * k, 1), "edge_labels": drawn,
+            "scaled": round(k, 3) if k < 1 else None}
+
+
+def _matrix_layout(spec: dict, budget: float) -> dict:
+    """风险矩阵排版（只算不画）：格子宽随最宽的一格走，行高随这一格里最多的条目行数走；
+    两个轴标签各占格子外面的一条边，不压格。"""
+    pt = _fig_pt()
+    em = _pt2cm(pt["node"])
+    pad, margin = 0.45 * em, 0.6 * em
+    rows, cols = int(spec.get("rows", 5)), int(spec.get("cols", 5))
+    cells: dict = {}
+    for c in spec.get("cells") or []:
+        cells.setdefault((int(c.get("r", 0)), int(c.get("c", 0))), []).extend(
+            str(x) for x in c.get("items") or [])
+    lines = {k: [_fit_lines(x, pt["node"], budget, 2) for x in v] for k, v in cells.items()}
+    wh = {k: _text_box([ln for item in ls for ln in item], pt["node"], pad, pad) for k, ls in lines.items()}
+    cw = max([v[0] for v in wh.values()] + [2.4 * em])
+    rh = [max([wh[(r, c)][1] for c in range(cols) if (r, c) in wh] + [1.8 * em]) for r in range(rows)]
+    ylab = str(spec.get("y_label", "影响：小 → 大"))
+    xlab = str(spec.get("x_label", "可能性：低 → 高"))
+    ylab_w = _pt2cm(_measure_text(ylab, pt["tick"])[1]) + 1.4 * em     # 竖排：占宽的是字高
+    xlab_h = _pt2cm(_measure_text(xlab, pt["tick"])[1]) + 1.0 * em
+    w = margin + ylab_w + cols * cw + margin
+    title = _title_lines(spec, pt["title"], w - 2 * margin)
+    top = margin + _pt2cm(_measure_text("\n".join(title), pt["title"])[1]) if title else 0.0
+    h = top + sum(rh) + xlab_h + margin
+    return dict(w=w, h=h, top=top, title=title, lines=lines, cw=cw, rh=rh, rows=rows, cols=cols,
+                ylab=ylab, xlab=xlab, ylab_w=ylab_w, xlab_h=xlab_h, margin=margin)
 
 
 def _render_matrix(spec: dict, out: Path) -> dict:
-    """风险矩阵：rows×cols 网格（缺省 5×5），灰阶深浅随严重度（行+列序数）加深。"""
-    import matplotlib.pyplot as plt
-
+    """风险矩阵：rows×cols 网格，灰阶深浅随严重度加深；一格多条目一行一条，没填的格子空着。"""
     rows, cols = int(spec.get("rows", 5)), int(spec.get("cols", 5))
     if not (2 <= rows <= 6 and 2 <= cols <= 6):
         die(f"矩阵 spec rows/cols 须在 2–6（当前 {rows}×{cols}）", 2)
-    cells: dict = {}
-    for c in spec.get("cells") or []:
-        r0, c0 = int(c.get("r", 0)), int(c.get("c", 0))
-        if not (0 <= r0 < rows and 0 <= c0 < cols):
-            die(f"矩阵 spec 单元格 r={r0} c={c0} 超出 {rows}×{cols} 网格", 2)
-        cells.setdefault((r0, c0), []).extend(str(x) for x in c.get("items") or [])
-    H = rows * 0.55 + 0.75
-    fig, ax = _fig_new(H, "风险矩阵")
-    ax.axis("off")
-    W = 10.0
-    ax.set_xlim(0, W)
-    ax.set_ylim(0, H)
-    shades = ["#ffffff", "#e6e6e6", "#c9c9c9", "#a6a6a6", "#7f7f7f"]
-    cw, rh = 8.4 / cols, 0.55
+    pt = _fig_pt()
+    node_pt = pt["node"]
+    items = [str(x) for c in spec.get("cells") or [] for x in c.get("items") or []]
+    b_hi = max((_pt2cm(_measure_text(t, node_pt)[0]) for t in items), default=0.0)
+    L = _matrix_layout(spec, _pick_budget(lambda b: _matrix_layout(spec, b)["w"], b_hi))
+    plan, k = _open_plan(L, "风险矩阵")
+    _draw_title(plan, L)
+    shades = _MATRIX_SHADES
+    span = max(rows + cols - 2, 1)
+    cw, rh, x0 = L["cw"], L["rh"], L["margin"] + L["ylab_w"]
+    grid_top = L["h"] - L["top"]
     for r in range(rows):
         for c in range(cols):
-            x0, y0 = 1.1 + c * cw, H - 0.75 - (r + 1) * rh
-            sev = min((rows - 1 - r) + c, 4)  # 左下轻、右上重
-            ax.add_patch(plt.Rectangle((x0, y0), cw - 0.04, rh - 0.04,
-                                       facecolor=shades[sev], edgecolor="#595959"))
-            items = cells.get((r, c)) or []
-            label = "、".join(_clip_label(x, 6) for x in items[:3])
-            ax.text(x0 + cw / 2, y0 + rh / 2,
-                    label if label else f"{r + 1}-{c + 1}",
-                    ha="center", va="center", fontsize=_fig_pt()["node"],
-                    color="#ffffff" if sev >= 4 else "#1a1a1a")
-    ax.text(1.1 + 4.2, 0.18, str(spec.get("x_label", "可能性：低 → 高")),
-            ha="center", va="center", fontsize=_fig_pt()["tick"])
-    ax.text(0.12, H - 0.75 - rows * 0.55 / 2, str(spec.get("y_label", "影响：小 → 大")),
-            ha="center", va="center", fontsize=_fig_pt()["tick"], rotation=90)
-    if spec.get("title"):
-        ax.set_title(spec["title"], fontsize=_fig_pt()["title"])
-    fig.tight_layout()
-    fig.savefig(out)
-    plt.close(fig)
-    return {"node": _fig_pt()["node"]}
+            y1 = grid_top - sum(rh[:r])
+            cx, cy = x0 + c * cw + cw / 2, y1 - rh[r] / 2
+            sev = (rows - 1 - r) + c              # 左下轻、右上重
+            fill = shades[round(sev * (len(shades) - 1) / span)]
+            plan.node(f"cell:{r}:{c}", cx, cy, cw - 0.05, rh[r] - 0.05, fill=fill,
+                      ec="#595959", lw=0.8, rounded=False)
+            if (r, c) in L["lines"]:
+                plan.text("\n".join(ln for item in L["lines"][(r, c)] for ln in item), cx, cy, node_pt,
+                          owner=f"cell:{r}:{c}", color=_ink_for(fill))
+    plan.text(L["xlab"], x0 + cols * cw / 2, L["margin"] + L["xlab_h"] / 2, pt["tick"])
+    plan.text(L["ylab"], L["margin"] + L["ylab_w"] / 2, grid_top - sum(rh) / 2, pt["tick"], rotation=90)
+    plan.finish("风险矩阵")
+    plan.save(out)
+    return {"node": node_pt, "font_pt": round(node_pt * k, 1), "scaled": round(k, 3) if k < 1 else None}
 
 
 def _render_data(spec: dict, out: Path) -> dict:
@@ -3207,7 +4192,8 @@ def _render_data(spec: dict, out: Path) -> dict:
             die("数据 spec pie 需要 values 与 labels 等长且合计大于 0", 2)
         fig, ax = _fig_new(3.6, "数据图")
         shades = ["#4d4d4d", "#7f7f7f", "#a6a6a6", "#c9c9c9", "#e6e6e6", "#969696"]
-        ax.pie(vals, labels=[_clip_label(x, 8) for x in labels],
+        ax.pie(vals, labels=["\n".join(_fit_lines(x, _fig_pt()["node"], 9 * _pt2cm(_fig_pt()["node"]), 2))
+                                  for x in labels],
                colors=[shades[i % len(shades)] for i in range(len(vals))],
                autopct="%.0f%%", textprops={"fontsize": _fig_pt()["node"]},
                wedgeprops={"edgecolor": "#ffffff", "linewidth": 1.5})
@@ -3243,7 +4229,7 @@ def _render_data(spec: dict, out: Path) -> dict:
     # 落在顶部（阅读顺序自上而下）。改前用 reversed(labels) 贴标签——条形与标签整体错位，
     # 值全安到别的角色头上（任何多行数据图必错位；WorkBuddy 真机视觉复核抓出，E129 钉：
     # 旁车 labels 契约=输入原序）。
-    ax.set_yticklabels([_clip_label(x, 10) for x in labels], fontsize=_fig_pt()["node"])
+    ax.set_yticklabels([str(x) for x in labels], fontsize=_fig_pt()["node"])
     ax.invert_yaxis()
     ax.tick_params(axis="x", labelsize=_fig_pt()["tick"])
     for side in ("top", "right", "left"):
@@ -3306,24 +4292,35 @@ def _mmd_escape(s: str) -> str:
     return re.sub(r'[&"|;{}<>]', lambda m: _MMD_ESC_MAP[m.group(0)], str(s)).replace("\n", " ").strip()
 
 
-def _spec_to_mermaid(spec: dict, direction: str, font_family: str) -> str:
-    """统一 JSON → mermaid 源码。init 指令头必须单行（多行 mermaid 认不出图类型）。"""
-    init = {"theme": "base", "themeVariables": {"fontFamily": font_family,
+def _spec_to_mermaid(spec: dict, direction: str, font_family: str, wrap=None) -> str:
+    """统一 JSON → mermaid 源码。init 指令头必须单行（多行 mermaid 认不出图类型）。
+    wrap(text)→行列表：给了就把标签折成多行、用 <br/> 连接——栅格化器不在汉字之间折行，
+    mermaid 自己按 wrappingWidth 的那套折行对中文不起作用，折行得由套件先做好；wrappingWidth
+    同时放到 _MMD_WRAP_PX，mermaid 就不会再去折套件已经折好的行。
+    look 取 classic：缺省的 neo 外观给节点描边用一条左深右浅的渐变（左边框灰度 51、右边框 229，
+    2026-12-05 实测），右边框看着像没画。"""
+    init = {"look": "classic",
+            "theme": "base", "themeVariables": {"fontFamily": font_family,
                                                 "fontSize": f"{_MMD_FONT_PX}px",
                                                 "primaryColor": "#ffffff",
                                                 "primaryBorderColor": "#333333",
                                                 "lineColor": "#333333"},
-            "flowchart": {"curve": "linear"}}
+            "flowchart": {"curve": "linear", "wrappingWidth": _MMD_WRAP_PX}}
     lines = ["%%{init: " + json.dumps(init, ensure_ascii=False) + "}%%",
              f"flowchart {direction}"]
+
+    def lab(s) -> str:
+        rows = wrap(s) if wrap else [str(s)]
+        return "<br/>".join(_mmd_escape(row) for row in rows)
+
     for n in spec.get("nodes") or []:
         nid = str(n.get("id"))
-        label = _mmd_escape(str(n.get("label", "")))
+        label = lab(n.get("label", ""))
         lines.append(f'    {nid}{{"{label}"}}' if n.get("type") == "decision"
                      else f'    {nid}["{label}"]')
     for e in spec.get("edges") or []:
-        lab = _mmd_escape(str(e.get("label", ""))) if e.get("label") else ""
-        arrow = f'-->|{lab}|' if lab else "-->"
+        lab_ = lab(e.get("label")) if e.get("label") else ""
+        arrow = f'-->|{lab_}|' if lab_ else "-->"
         lines.append(f'    {e.get("from")} {arrow} {e.get("to")}')
     return "\n".join(lines)
 
@@ -3342,38 +4339,205 @@ def _svg_viewbox(svg: str):
     return (None, None)
 
 
-def _render_flow(spec: dict, out: Path) -> dict:
-    """流程图：mermaid 可用且中文字体文件在 → 横竖各排一次取纸上字大的方向；否则 matplotlib 简版。
-    返回旁车信息（engine/width_cm/height_cm/font_pt）。"""
-    by_id = _nodes_by_id(spec, "流程")
+def _mermaid_gap() -> str:
+    """流程图走不了 mermaid 的原因（给 [降级] 回显用）：模块导不进来就原样带上异常与当前
+    解释器——常州真机（2026-12-04）开发机装着 mermaidx、宿主沙箱跑脚本的解释器里没有，
+    六张流程图全降级而模型毫不知情。"""
+    try:
+        import mermaidx  # noqa: F401
+    except Exception as e:  # noqa: BLE001——装坏了（不止 ImportError）同样走不了
+        return f"当前解释器 {sys.executable} 导入不了 mermaidx（{type(e).__name__}: {str(e)[:80]}）"
+    return "没找到 mermaid 能用的中文字体文件"
+
+
+class _MermaidFallback(Exception):
+    """mermaid 自动排版这条路走不通（没装、缺中文字体文件、量字器挂不上、排版对账未过）——
+    调用方退回内置排版，带上原因出声。"""
+
+
+class _MmdMeasurer:
+    """mermaid 排版时的量字器。mermaidx 自带的那只拿 DejaVu Sans 量，这个字体没有汉字，每个汉字
+    按 0.6 个字宽算（「推送」量成 21.6 像素、真宽 36；2026-12-05 实测）——连线标签的文字框只有
+    真宽的六成，栅格化时字被横向压进去，这就是「连线上的字偏小」的成因；节点名过了六七个字
+    同样被压。这里换成真正拿去画的那个中文字体：量与画同一个字体，框才装得下字。
+    接口形状照 mermaidx.engines._common.TextMeasurer（四个方法、参数原样接收）；family 一律
+    不用——画的时候整张图继承根元素的中文字体，量的也必须是它。"""
+
+    def __init__(self, nfonts, family: str) -> None:
+        self._nf, self._fam = nfonts, family
+        self._fonts: dict = {}
+
+    @staticmethod
+    def _bold(weight) -> bool:
+        try:
+            if int(weight or 0) >= 600:
+                return True
+        except (TypeError, ValueError):
+            pass
+        return str(weight).strip().lower() in ("bold", "bolder")
+
+    def _font(self, size, weight) -> tuple:
+        bold = self._bold(weight)
+        key = (bold, round(float(size or 16), 2))
+        if key not in self._fonts:
+            self._fonts[key] = self._nf.Font(self._nf.get_font_face(self._fam, bold, False), key[1])
+        return self._fonts[key], bold
+
+    def width(self, text, size, family, weight, style) -> float:
+        return self._font(size, weight)[0].measure_text(text or "")
+
+    def full(self, text, size, family, weight, style) -> dict:
+        font, _ = self._font(size, weight)
+        return {"width": font.measure_text(text or ""), "ascent": font.ascent,
+                "descent": -font.descent, "xHeight": font.x_height}
+
+    def glyphs(self, text, size, family, weight, style) -> list:
+        return [list(b) for b in self._font(size, weight)[0].glyph_boxes(text or "")]
+
+    def foreign_object(self, html, size, family, weight, style) -> dict:
+        font, bold = self._font(size, weight)
+        return self._nf.measure_foreign_object(html or "", font, family=self._fam, bold=bold)
+
+
+def _mmd_setup() -> dict:
+    """mermaid 自动排版的准备：注册中文字体、起排版引擎、把量字器换成按中文字体量的那只。
+    返回 {"m","family","font","wrap"}（font 是 mermaid 字号下的量字字体，wrap 是标签折行函数）；
+    走不通抛 _MermaidFallback（带原因）。量字器是换在 mermaidx 排版引擎实例的 _measurer 上——
+    私有接口，只在锁定的 _MERMAIDX_VER 上挂；版本对不上就不走 mermaid（退回内置排版并出声），
+    不拿量错的框出压扁的字。"""
     m = _load_mermaidx()
-    fam = _cjk_font_file() if m is not None else None
-    if m is None or fam is None:
-        _matplotlib_with_cjk()   # 降级简版仍要过 matplotlib 与中文字体的同款探测
-        r = _render_flow_mpl(spec, out)
-        return {"engine": "matplotlib", "width_cm": _DIAGRAM_CONTENT_CM,
-                "font_pt": _fig_pt()["node"], **r}
+    fam = _cjk_font_file()
+    if m is None:
+        raise _MermaidFallback(_mermaid_gap())
+    if fam is None:
+        raise _MermaidFallback("没找到 mermaid 能用的中文字体文件")
     font_family, font_path = fam
-    import novasvg.fonts as nfonts
-    for bold in (False, True):  # 同一文件注册常规与粗体（mermaid 加粗标题用）
-        nfonts.add_font_face_from_file(font_family, bold, False, str(font_path))
-    best = None
-    last_err = ""
+    ver = getattr(m, "__version__", None)
+    if ver != _MERMAIDX_VER:
+        raise _MermaidFallback(f"mermaidx 版本是 {ver or '未知'}，与锁定的 {_MERMAIDX_VER} 不一致")
+    try:
+        import novasvg.fonts as nfonts
+        for bold in (False, True):  # 同一文件注册常规与粗体（mermaid 加粗标题用）
+            nfonts.add_font_face_from_file(font_family, bold, False, str(font_path))
+        meas = _MmdMeasurer(nfonts, font_family)
+        meas.width("字", _MMD_FONT_PX, font_family, "normal", "normal")   # 字体文件读不出来在这里就露馅
+        # 排版引擎是惰性起的（第一次真渲染才建）：先排一张单节点的把它叫起来
+        m.render(_spec_to_mermaid({"nodes": [{"id": "a", "label": "字"}], "edges": []}, "TD",
+                                  font_family)).svg()
+        n = 0
+        for eng in getattr(getattr(m, "diagram", None), "_engines", {}).values():
+            if getattr(eng, "started", False) and getattr(eng, "_measurer", None) is not None:
+                eng._measurer = meas
+                n += 1
+    except Exception as e:  # noqa: BLE001——接口对不上的各种形态一律归成「挂不上」
+        raise _MermaidFallback(f"mermaidx 的量字接口挂不上（{type(e).__name__}: {str(e)[:60]}）") from None
+    if not n:
+        raise _MermaidFallback("mermaidx 排版引擎的内部接口与锁定的版本对不上，量字器挂不上")
+    font = meas._font(_MMD_FONT_PX, "normal")[0]
+
+    def wrap(text) -> list:
+        """标签折行：一行最宽约 12 个汉字（_MMD_WRAP_PX 留 4 像素余量）；短标签不碎拆；
+        行首不留句读。只按宽度折，不做语义断句。"""
+        s = " ".join(str(text).split())
+        if not s:
+            return [""]
+        toks = _text_tokens(s)
+        ws = [font.measure_text(t) for t in toks]
+        budget = _MMD_WRAP_PX - 4
+        if sum(ws) <= budget:
+            return [s]
+        n = len(_greedy_lines(toks, ws, budget))
+        cap = min(_FIT_MAX_LINES, max(1, math.ceil(sum(ws) / _MMD_FONT_PX / 3)))
+        return ["".join(line).strip() for line in _kinsoku(_balanced_lines(toks, ws, min(n, cap)))]
+
+    return {"m": m, "family": font_family, "font": font, "wrap": wrap}
+
+
+def _mmd_svg(spec: dict, direction: str, env: dict) -> str:
+    return env["m"].render(_spec_to_mermaid(spec, direction, env["family"], env["wrap"])).svg()
+
+
+def _mmd_label_overflow(svg: str, env: dict) -> str | None:
+    """mermaid 排版的排版对账：每个标签的真字宽（逐行）不得超过它自己的文字框宽——超了，
+    栅格化时字要么被横向压扁、要么撑出节点。返回第一处装不下的文字；都对得上返回 None。"""
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(svg)
+    except ET.ParseError:
+        return "（SVG 解析不了，没法对账）"
+    xh = "{http://www.w3.org/1999/xhtml}"
+
+    def text_lines(el) -> list:
+        buf: list = []
+
+        def walk(node):
+            buf.append(node.text or "")
+            for ch in node:
+                if ch.tag == xh + "br":
+                    buf.append("\n")
+                elif ch.tag == xh + "p":
+                    buf.append("\n")
+                    walk(ch)
+                    buf.append("\n")
+                else:
+                    walk(ch)
+                buf.append(ch.tail or "")
+        walk(el)
+        return [t.strip() for t in "".join(buf).split("\n") if t.strip()]
+
+    for fo in root.iter("{http://www.w3.org/2000/svg}foreignObject"):
+        try:
+            box_w = float(fo.get("width") or 0)
+        except ValueError:
+            box_w = 0.0
+        for line in text_lines(fo):
+            if env["font"].measure_text(line) > box_w + 0.6:
+                return line
+    return None
+
+
+def _render_flow(spec: dict, out: Path) -> dict:
+    """流程图：mermaid 可用且中文字体文件在 → 横竖各排一次，取纸上字大的方向（字一样大取矮的；
+    图不放大到超过字的自然大小）；mermaid 这条路走不通（没装、缺字体、量字器挂不上、排版对账
+    未过）→ 降级到内置排版，旁车记 degraded（原因）——cmd_diagram 据此回显 [降级] 行，不静默。
+    返回旁车信息（engine/width_cm/height_cm/font_pt）。"""
+    _nodes_by_id(spec, "流程")
+    gap = ""
+    try:
+        env = _mmd_setup()
+    except _MermaidFallback as e:
+        env = None
+        gap = str(e)
+    if env is not None:
+        try:
+            return _render_flow_mermaid(spec, out, env)
+        except _MermaidFallback as e:
+            gap = str(e)
+    _matplotlib_with_cjk()   # 降级内置排版仍要过 matplotlib 与中文字体的同款探测
+    return {"engine": "matplotlib", "width_cm": _DIAGRAM_CONTENT_CM, **_render_flow_mpl(spec, out),
+            "degraded": gap}
+
+
+def _render_flow_mermaid(spec: dict, out: Path, env: dict) -> dict:
+    """mermaid 自动排版出图。横竖各排一次，缩放比同时受版心宽、一页高、字的自然大小三件事限制，
+    取纸上字大的方向（字一样大——小图两个方向都到了自然大小——取矮的）。排完做排版对账
+    （_mmd_label_overflow）：对不上不当成图，抛 _MermaidFallback 退回内置排版。"""
+    k_max = _MMD_NATURAL_PT / (_MMD_FONT_PX * _PX2PT)   # 厘米／SVG 像素：字到自然大小时的缩放比
+    best, last_err = None, ""
     for direction in ("TD", "LR"):
         try:
-            d = m.render(_spec_to_mermaid(spec, direction, font_family))
-            w, h = _svg_viewbox(d.svg())
+            svg = _mmd_svg(spec, direction, env)
+            w, h = _svg_viewbox(svg)
         except Exception as e:  # noqa: BLE001——一个方向排坏了试另一个，两个都坏才报
             last_err = str(e)
             continue
         if not w or not h:
             continue
-        # 纸面字号上限：拉满版心宽时 = _MMD_FONT_PX×(版心宽/画布宽)；限高一页时同理——两者取小
-        f_full = _MMD_FONT_PX * (_DIAGRAM_CONTENT_CM / w) * _PX2PT
-        f_hlim = _MMD_FONT_PX * (_DIAGRAM_MAX_H_CM / h) * _PX2PT
-        cand = {"direction": direction, "w": w, "h": h, "font_pt": min(f_full, f_hlim),
-                "width_cm": min(_DIAGRAM_CONTENT_CM, _DIAGRAM_MAX_H_CM * w / h)}
-        if best is None or cand["font_pt"] > best["font_pt"]:
+        k = min(k_max, _DIAGRAM_CONTENT_CM / w, _DIAGRAM_MAX_H_CM / h)
+        cand = {"direction": direction, "svg": svg, "k": k, "font_pt": _MMD_FONT_PX * k * _PX2PT,
+                "width_cm": w * k, "height_cm": h * k}
+        if (best is None or cand["font_pt"] > best["font_pt"] + 1e-6
+                or (abs(cand["font_pt"] - best["font_pt"]) <= 1e-6 and cand["height_cm"] < best["height_cm"])):
             best = cand
     if best is None:
         die(f"mermaid 两个方向都排不出来（spec 可能成环）：{last_err[:160]}"
@@ -3382,11 +4546,13 @@ def _render_flow(spec: dict, out: Path) -> dict:
         die(f"流程图规模太大：横竖两种排法纸上字号都低于 {_PAPER_FONT_MIN:g} 磅"
             f"（最好 {best['font_pt']:.1f} 磅，{best['direction']} 向）"
             f"——把 spec 拆成两张分图（如按阶段切两段）", 2)
-    src = _spec_to_mermaid(spec, best["direction"], font_family)
-    d = m.render(src)
-    png = d.png(width=int(best["width_cm"] / 2.54 * 200), background="#ffffff")
+    bad = _mmd_label_overflow(best["svg"], env)
+    if bad:
+        raise _MermaidFallback(f"mermaid 排出来的标签装不进自己的文字框（「{bad[:14]}」）")
+    png = env["m"].svg_to_png(best["svg"], width=int(best["width_cm"] / 2.54 * 200), background="#ffffff")
     out.write_bytes(png)
     return {"engine": "mermaid", "width_cm": round(best["width_cm"], 1),
+            "height_cm": round(best["height_cm"], 1),
             "font_pt": round(best["font_pt"], 1), "direction": best["direction"]}
 
 
@@ -3463,9 +4629,17 @@ def cmd_diagram(args) -> None:
     info.update({"width_cm": round(float(width_cm), 1),
                  "height_cm": round(h_img / 200 * 2.54, 1) if h_img else None})
     _write_sidecar(fig, info)
+    eng = info["engine"] + ("（降级）" if info.get("degraded") else "")
     how = (f"按宽 {info['width_cm']} 厘米插入字即 {info.get('font_pt', _fig_pt()['node'])} 磅"
-           if info.get("engine") == "mermaid" else "满版心插入")
-    print(f"[已出图] {fig}（{_KIND_CN[kind]}图，{extra}，引擎 {info['engine']}"
+           if info.get("engine") == "mermaid" or info.get("scaled") else "满版心插入")
+    if info.get("degraded"):
+        # 降级必须出声，且紧挨着 [已出图] 行——模型的输出常被 tail 截掉开头
+        print(f"[降级] 流程图没走 mermaid 自动排版：{info['degraded']}——已用内置排版出图"
+              f"（文字完整不折损；排不下会退出码 2，不出烂图）。\n"
+              f"        恢复自动排版：在同一个解释器里装上后重跑本命令——"
+              f"{sys.executable} -m pip install mermaidx=={_MERMAIDX_VER}\n"
+              f"        装不上就按这张图交付，收尾说明里带一句，不要为它停下交付。")
+    print(f"[已出图] {fig}（{_KIND_CN[kind]}图，{extra}，引擎 {eng}"
           f"{'，' + str(info['direction']) + '向' if info.get('direction') else ''}；{how}"
           f"——用 image 子命令插入节文件，建议宽度已记在同旁车文件里）")
 
@@ -3646,6 +4820,22 @@ def ff_outline_tpl(md_text: str) -> list[tuple[str, str, list[str]]]:
             ids = [f"TPL-{int(n):02d}" for n in _FF_TPL_ANY_RE.findall(rest)]
             if ids:
                 out.append((vol, name.strip(), ids))
+    return out
+
+
+def ff_tpl_leaves(work: Path, outline_text: str, vol: str | None = None) -> set[str]:
+    """挂了模板编号的叶子节名（vol 给了就只看这一册）：目录「来源标注」里认得出、登记表里查得到
+    的 TPL。合册与 inspect 拿它认「格式件节」——与 format_fidelity 的触发同口径（节与原件的
+    对应只认目录的来源标注）。"""
+    registry = ff_tpl_registry(work)
+    if not registry or not outline_text:
+        return set()
+    out: set[str] = set()
+    for ovol, title, ids in ff_outline_tpl(outline_text):
+        if vol is not None and sanitize_name(ovol) != sanitize_name(vol):
+            continue
+        if any(i in registry for i in ids):
+            out.add(title)
     return out
 
 
@@ -4120,7 +5310,10 @@ def _number_figures(master, chapter_plan) -> list[str]:
     """合册收尾给图题编「图<章号>-<章内序号>」（--number-figures）。写节时节标题还没有
     章号、同章多节各编各的必撞号，所以编号放在合册：章号取 chapter_plan 的正文一级章
     （前置区不编号并点名）。只认图题样式（Figure Caption/Table Caption——image --caption
-    生成的那两个，无样式的手写题注识别不到）；已有「图X-Y」前缀的（重跑/旧稿）按新章号改写。"""
+    生成的那两个，无样式的手写题注识别不到）；其中 Table Caption 挂在表格旁（紧邻
+    w:tbl，表题在表上/表下两种落位都算）或以「表<数字>」开头的是表题，逐字不动、不占
+    图序号（改前被当图题套出「图1-1　表1-1　…」双前缀，还把同章图挤错号）；已有
+    「图X-Y」前缀的（重跑/旧稿）按新章号改写。"""
     chap_of_title: dict = {}
     for title, depth, num, in_front, chap1 in chapter_plan:
         if depth == 1 and not in_front and chap1:
@@ -4129,6 +5322,7 @@ def _number_figures(master, chapter_plan) -> list[str]:
     cur: str | None = None
     seq = 0
     total = 0
+    tbl_caps = 0
     for p in master.paragraphs:
         try:
             sname = p.style.name if p.style is not None else ""
@@ -4141,6 +5335,12 @@ def _number_figures(master, chapter_plan) -> list[str]:
             continue
         if sname not in ("Figure Caption", "Table Caption") or not key:
             continue
+        if sname == "Table Caption":
+            prev, nxt = p._p.getprevious(), p._p.getnext()
+            if re.match(r"^表\s*\d", key) or (prev is not None and prev.tag == qn("w:tbl")) \
+                    or (nxt is not None and nxt.tag == qn("w:tbl")):
+                tbl_caps += 1
+                continue
         total += 1
         m = re.match(r"^图\s*\d{1,3}\s*[-–]\s*\d{1,3}\s*", key)
         rest = key[m.end():].strip() if m else key
@@ -4155,10 +5355,51 @@ def _number_figures(master, chapter_plan) -> list[str]:
                 r.text = ""
         else:
             p.add_run(new_text)
+    if tbl_caps:
+        notes.append(f"表题 {tbl_caps} 处不参与编号（--number-figures 只编图题）")
     if total == 0:
         notes.append("整本没有识别到图题（按 Figure Caption/Table Caption 样式识别）——"
                      "加图请用 image --caption，编号才接得上")
     return notes
+
+
+def _check_writing_cmd() -> str:
+    """全局校验命令里的脚本路径跟安装形态走（单包扁平 → 平级 → stages），按当前目录写相对路径。
+    提醒文案里不能写死环节目录前缀——发货源码里出现带斜杠的环节目录名，打包器判「环节目录残留」
+    （2026-12-04 发版闸坐实：一句提醒把整次构建拦下）。"""
+    here = Path(__file__).resolve().parent
+    for scripts in (here, here.parent.parent / "tender-writing" / "scripts",
+                    here.parent / "stages" / "tender-writing" / "scripts"):
+        p = scripts / "check_writing.py"
+        if p.is_file():
+            try:
+                return p.relative_to(Path.cwd()).as_posix()
+            except ValueError:
+                return p.as_posix()
+    return "check_writing.py"
+
+
+def _check_freshness_note(work: Path, body_dir: Path) -> str:
+    """合册前置提醒（只提醒不拦）：全局校验的落盘结果 work/review/check-result.json 不存在、
+    不是全局模式、或比最新的节文件旧，就返回一行提醒；否则空串。校验与合册分属两步，拦会把
+    「校验自身出错」变成交付故障——真机上整场没跑全局校验、问题随成品交付，缺的就是这一句。"""
+    res = work / "review" / "check-result.json"
+    how = (f"先跑 python3 {_check_writing_cmd()} --work work "
+           "--json work/review/check-result.json（含递交前自检），红灯处理完或向用户点名后再合册")
+    if not res.is_file():
+        return f"  ⚠️ 没找到全局校验结果（{res.as_posix()}）——{how}"
+    try:
+        mode = json.loads(res.read_text(encoding="utf-8")).get("mode")
+    except Exception:  # noqa: BLE001
+        mode = None
+    if mode != "global":
+        return f"  ⚠️ 上一次落盘的校验不是全局校验（mode={mode}）——{how}"
+    secs = [p for p in list(body_dir.glob("*.docx")) + list(body_dir.glob("*/*.docx"))
+            if not p.name.startswith(("整本-", "~$", ".~"))]
+    newest = max((p.stat().st_mtime for p in secs), default=0)
+    if newest > res.stat().st_mtime + 2:
+        return "  ⚠️ 全局校验结果比节文件旧（校验之后又改过节文件）——重新跑一遍全局校验再合册"
+    return ""
 
 
 def cmd_assemble(args) -> None:
@@ -4170,7 +5411,8 @@ def cmd_assemble(args) -> None:
     outline_path = work / "outline" / "tender-response-docs.md"
     if not outline_path.is_file():
         die(f"目录文件不存在：{outline_path}（先完成目录树）")
-    volumes = parse_outline(outline_path.read_text(encoding="utf-8"))
+    outline_text = outline_path.read_text(encoding="utf-8")
+    volumes = parse_outline(outline_text)
     if not volumes:
         die(f"目录文件未解析出任何响应文件（核对「# 响应文件：X」标题与树格式）")
     body_dir = work / "body"
@@ -4188,6 +5430,9 @@ def cmd_assemble(args) -> None:
             print(f"- {b}")
         print(f"  {_FF_FIX}")
         sys.exit(2)
+    note = _check_freshness_note(work, body_dir)
+    if note:
+        print(note)
     multi = len(volumes) > 1
     warnings: list[str] = []
     # 成品落工作目录根目录（_root_of），文件名「投标文件-<项目>-<公司>」：项目与主体模型明给优先，
@@ -4253,9 +5498,14 @@ def cmd_assemble(args) -> None:
         in_front = True  # 目录节点之前=前置区
         toc_marker = None
         merged = 0
+        # 节内容直写字体归一的范围＝非格式件节带进整本的顶层块（_solidify_fonts 的 normalize）。
+        # 封面节与挂了模板编号的节不进——设计字体与招标原件的样子不动
+        tpl_leaves = ff_tpl_leaves(work, outline_text, vol["name"])
+        norm_blocks: set = set()
+        n_kept_sections = 0
 
         def _emit_node(node, depth):
-            nonlocal in_front, toc_marker, merged, taken_ids, seen_chapter
+            nonlocal in_front, toc_marker, merged, taken_ids, seen_chapter, n_kept_sections
             title = node["text"]
             if title == "封面":
                 sf = _section_file(body_dir, vol["name"], title, multi)
@@ -4335,7 +5585,12 @@ def cmd_assemble(args) -> None:
                 if any(st.values()):
                     warnings.append(f"节文件「{title}」含修订痕迹/批注锚——已接受修订并清理"
                                     f"（{_fmt_stats(st)}），整本按清理后内容合并")
+                n_before = len(_body_kids(master))
                 composer.append(sub_doc)
+                if title in tpl_leaves:
+                    n_kept_sections += 1   # 格式件节只拷不改：带进来的字体原样留着
+                else:
+                    norm_blocks.update(_body_kids(master)[n_before:])
                 used_files.add(sf)
             else:
                 warnings.append(f"缺失节：{title}（{'前置页' if in_front else '章节'}，整本中留空位）")
@@ -4363,7 +5618,7 @@ def cmd_assemble(args) -> None:
         toc_end = None
         if toc_marker is not None:
             toc_end = _fill_toc(master, toc_marker, toc_entries, toc_depth)
-        _restyle_all(master, chapter_plan, numbering, args.flat_outline)
+        n_lists = _restyle_all(master, chapter_plan, numbering, args.flat_outline)
         fig_notes: list[str] = []
         if getattr(args, "number_figures", False):
             fig_notes = _number_figures(master, chapter_plan)
@@ -4371,7 +5626,7 @@ def cmd_assemble(args) -> None:
                 fig_notes.append(what)
         _apply_body_indents(master)
         _clear_table_cell_indents(master)
-        font_notes = _solidify_fonts(master)
+        font_notes = _solidify_fonts(master, normalize=norm_blocks)
         _apply_landscape_regions(master, chapter_plan, landscape_titles)
         # 孤儿节文件点名（多册只扫本册子目录，单册扫 body 根）
         if not any(n["text"] == "目录" for n in vol["nodes"]):
@@ -4397,6 +5652,10 @@ def cmd_assemble(args) -> None:
         warnings += kept
         if font_notes:
             print("  [字体固化] " + "；".join(font_notes))
+        if n_kept_sections:
+            print(f"  [字体固化] 格式件节 {n_kept_sections} 个的直写字体未动（格式件只拷不改）")
+        if n_lists:
+            print(f"  [标题编号] 剥除 {n_lists} 个标题段直挂的列表编号——导航窗格与刷新后的目录不再带项目符号")
         if fig_notes:
             print("  [图注编号] " + "；".join(fig_notes))
         print("  对用户口径：整本 Word 文档已生成（「合册」是内部动作，"
@@ -4683,17 +5942,50 @@ def _chap_match(text: str, title: str) -> bool:
     return t == title.strip() or t.endswith(title.strip())
 
 
+def _strip_heading_list(p, doc) -> bool:
+    """标题段直挂的列表编号剥掉（连同拷入的列表缩进），返回是否剥了。
+
+    素材拷入的标题带着 pPr/numPr：导航窗格与 F9 刷新后的目录里这一条会带项目符号。标题样式
+    自带自动编号时（用户模板把多级列表挂在标题样式上）剥完要显式关掉——不然一剥反而冒出样式
+    的编号，跟合册写死的字面编号重号。numId=0 是显式「取消编号」，不动。"""
+    ppr = p._p.find(qn("w:pPr"))
+    if ppr is None:
+        return False
+    npr = ppr.find(qn("w:numPr"))
+    if npr is None:
+        return False
+    nid = npr.find(qn("w:numId"))
+    if nid is not None and nid.get(qn("w:val")) == "0":
+        return False
+    ppr.remove(npr)
+    for ind in ppr.findall(qn("w:ind")):
+        ppr.remove(ind)
+    for st in _style_chain(p._p, doc):
+        sppr = st.element.find(qn("w:pPr"))
+        snpr = sppr.find(qn("w:numPr")) if sppr is not None else None
+        if snpr is None:
+            continue
+        snid = snpr.find(qn("w:numId"))
+        if snid is None or snid.get(qn("w:val")) != "0":
+            ppr.get_or_add_numPr().get_or_add_numId().val = 0
+            break
+    return True
+
+
 def _restyle_all(master: Document, chapters: list, scheme: str,
-                 flat_outline: bool = False) -> None:
-    """单遍重排：depth≥2 章标题降一级；节内小标题按树深度降级 + 接续节号。
+                 flat_outline: bool = False) -> int:
+    """单遍重排：depth≥2 章标题的样式层级跟树深走（二级→二级、三级→三级，封顶四级）；节内小标题
+    按树深度降级 + 接续节号。
     导航大纲默认继承 Heading 样式层级（导航窗格出树形、TOC 域刷新不丢子级）；
     flat_outline=True 时直写 outlineLvl=9 摘出导航（导航降噪的特殊场景，显式
     选入——代价是导航全扁平、F9 刷目录丢二级以下条目）。扁平目录（节直接挂
     册下，depth=1）的节内小标题同样编号（10.1 式——chapter 方案的章号是
     「第十章」汉字形态，前缀须换 counters 的阿拉伯章号拼）。章标题与计划错位
     （节文件缺失/被删，整本中留空位）时按标题在剩余计划内向后对位，跳过缺章
-    继续接续小标题编号；完全对不上才中断该章的小标题处理。"""
+    继续接续小标题编号；完全对不上才中断该章的小标题处理。章标题与小标题直挂的列表编号
+    一并剥掉（_strip_heading_list），返回剥了几处。"""
     idx = 0
+    n_lists = 0
     cur: tuple[str, int, bool, str] | None = None  # (章号, 树深, 前置区, 阿拉伯章号)
     last_chap = -1
     sub_counters: dict[int, int] = {}
@@ -4719,10 +6011,14 @@ def _restyle_all(master: Document, chapters: list, scheme: str,
                 idx = hit + 1
                 cur = (num, depth, in_front, arab)
                 if depth >= 2:
+                    # 章标题层级跟树深走（二级→二级、三级→三级、再深封顶四级）：评分驱动的目录是
+                    # 「册→评分项章→要点节」三层，都排成二级时评分项与要点在版面和目录里同级
                     try:
-                        p.style = master.styles["Heading 2"]
+                        p.style = master.styles[f"Heading {min(depth, 4)}"]
                     except KeyError:
                         pass
+                if _strip_heading_list(p, master):
+                    n_lists += 1
                 continue
             cur = None
             continue
@@ -4739,6 +6035,8 @@ def _restyle_all(master: Document, chapters: list, scheme: str,
         ppr = p._p.get_or_add_pPr()
         for old_lvl in ppr.findall(qn("w:outlineLvl")):
             ppr.remove(old_lvl)  # copy-from 带入的直写层级一并清掉，统一继承样式
+        if _strip_heading_list(p, master):
+            n_lists += 1
         if flat_outline:
             lvl = OxmlElement("w:outlineLvl")
             lvl.set(qn("w:val"), "8")  # 0 基：第 9 级=正文级，不进导航窗格/TOC 域
@@ -4759,6 +6057,7 @@ def _restyle_all(master: Document, chapters: list, scheme: str,
         sub = ".".join(parts)
         prefix = arab if (depth == 1 and scheme == "chapter" and arab) else num.strip()
         _rewrite_para_text(p, f"{prefix}.{sub}{_num_gap(depth)}{p.text}" if sub else f"{prefix}{_num_gap(depth)}{p.text}")
+    return n_lists
 
 
 def _merge_comments(master: Document, used_files: set[Path]) -> int:
@@ -5318,7 +6617,7 @@ _KWD_UP = re.compile("(?:" + _TOTAL_KW + r")[^\n]{0,14}?(?:为|是|[:：])\s*(?:
 _FINAL_KW = re.compile(r"最后报价|最终报价|二次报价|成交报价")
 _NOT_TOTAL_KW = re.compile(r"保证金|保函|押金|罚款|罚金|违约金|赔偿|预算|控制价|最高限价")
 _QUOTE_CTX = re.compile(r"报价|开标|投标总价|响应报价|一览表")
-_INTERNAL_ID_RE = re.compile(r"(?<![A-Za-z0-9])(?:MAND|TPL|REQ|SCORE)-\d{1,3}(?![A-Za-z0-9])", re.I)
+_INTERNAL_ID_RE = re.compile(r"(?<![A-Za-z0-9])(?:MAND|TPL|REQ|SCORE|DQ)-\d{1,3}(?![A-Za-z0-9])", re.I)
 PLACEHOLDER_CORE = re.compile(r"【\s*(待补|待澄清|待确认|待补充|待定|待核验)[^】]*】|TODO|FIXME")
 _PASTE_RE = re.compile(r"[(（]\s*此处贴入")
 _BLANK_AMOUNT_RE = re.compile(r"[_＿\s×Xxｘ/／—\-–]*")   # 「小写：_______」：该填总价的地方还是空白
@@ -5662,14 +6961,64 @@ def _new_finding(kind, level, file, where, what, basis, anchor="", order=0) -> d
             "basis": basis, "anchor": anchor, "order": order}
 
 
+_HEAD_STYLE_NAME = re.compile(r"^(heading|标题)\d$")
+_FONT_MIX_MIN = 20      # 少数那种字体至少这么多字才点名（经验值：单个符号、两三个字的落款不算混用）
+_CJK_CHARS = re.compile(r"[\u3400-\u9fff\u3000-\u303f\uff00-\uffef]")
+_LATIN_CHARS = re.compile(r"[A-Za-z0-9]")
+
+
+def _is_head_style(sname: str) -> bool:
+    return bool(_HEAD_STYLE_NAME.match(re.sub(r"\s+", "", sname or "").lower()))
+
+
+def _run_face(r_el, p_el, doc, cache: dict) -> tuple[str | None, str | None]:
+    """一个 run 生效的（中文, 西文）字体：直写 → 所在段落的样式链 → 文档默认值 → 主题。
+    读不出字体、或者 run 不带文字的都不在此处理（调用方先滤掉空 run）。"""
+    ea = asc = None
+    rpr = r_el.find(qn("w:rPr"))
+    rf = rpr.find(qn("w:rFonts")) if rpr is not None else None
+    if rf is not None:
+        ea = (rf.get(qn("w:eastAsia")) or "").strip() or None
+        if ea is None and rf.get(qn("w:eastAsiaTheme")):
+            ea = _theme_face(doc, rf.get(qn("w:eastAsiaTheme")), "ea", cache)
+        asc = (rf.get(qn("w:ascii")) or "").strip() or None
+        if asc is None and rf.get(qn("w:asciiTheme")):
+            asc = _theme_face(doc, rf.get(qn("w:asciiTheme")), "latin", cache)
+    if ea is None or asc is None:
+        s_ea, s_asc = (None, None)
+        try:
+            from docx.text.paragraph import Paragraph
+
+            s_ea, s_asc = _chain_face(doc, Paragraph(p_el, doc).style, cache)
+        except Exception:  # noqa: BLE001
+            pass
+        ea, asc = ea or s_ea, asc or s_asc
+    return ea, asc
+
+
+def _font_spot(sname: str, in_tbl: bool) -> str:
+    """字体混用按哪一类段落分开算：表格、标题、目录条目、题注各成一类，其余是正文段。"""
+    if in_tbl:
+        return "表格文字里"
+    low = re.sub(r"\s+", "", sname or "").lower()
+    if _is_head_style(sname):
+        return f"标题（{sname}）里"
+    if re.match(r"^toc\d$", low) or low.startswith("toc"):
+        return "目录条目里"
+    if "caption" in low or "题注" in sname:
+        return "题注里"
+    return "正文段里"
+
+
 def inspect_docx(path, final=False, core_placeholders=True, props=True, label=None, totals=None,
-                 scope=None) -> list[dict]:
+                 scope=None, skip_titles=None) -> list[dict]:
     """单份文档的只读检查，返回发现清单（见本段开头说明）。
 
     final=True 按递交前的稿子查（未处理的批注算问题）；core_placeholders=False 时不重复查
     【待补】类占位（流水线里 check_writing 已当红线拦）。totals 收集各处写的总价供跨文件
     对账；scope 记已检查的范围。每类检查各自兜异常——检查自身出错只产出一条「没能执行」
-    的疑似发现，不许拖垮调用方（与格式件保真核对同一条纪律）。props=False 不看文档属性。"""
+    的疑似发现，不许拖垮调用方（与格式件保真核对同一条纪律）。props=False 不看文档属性。
+    skip_titles 是整本里不查字体混用的节名（--work 认得的格式件节：招标原件自带的字体）。"""
     path = Path(path)
     label = path.stem if label is None else label
     totals = [] if totals is None else totals
@@ -6249,6 +7598,75 @@ def inspect_docx(path, final=False, core_placeholders=True, props=True, label=No
                 "图题（Figure/Table Caption 样式）与正文/表格「图X-Y」引用对账")
 
     guard("图引用", figrefs_pass)
+
+    def head_list_pass():
+        """标题段挂列表编号。项目符号让导航窗格与 F9 刷新后的目录带圆点（素材拷入的标题带着
+        pPr/numPr，2026-12-04 真机 35 节的技术标里 5 条）；自带编号的标题再挂自动编号会重号。
+        只挂自动编号、文字没自带编号的是正常写法（多级列表挂在标题样式上的文档），不出声。"""
+        root = _numbering_root(doc)
+        for p in body.iter(qn("w:p")):
+            if not _is_head_style(_style_name(p, doc)):
+                continue
+            info = _num_info(p, doc, root)
+            if not info:
+                continue
+            fmt, txt = info
+            text = para_text_full(p).strip()
+            where, anchor = para_where(p)
+            if fmt == "bullet":
+                add("heading_list", "确定", where, "标题段挂着项目符号",
+                    "导航窗格和刷新后的目录里，这一条会带圆点——素材拷入的标题带着列表编号；重新合册会剥掉",
+                    anchor)
+            elif SELF_NUMBERED.match(text):
+                add("heading_list", "确定", where, "标题自带编号又挂了自动编号，会重号",
+                    f"文字以「{text[:14]}」开头，自动编号再加一个「{_num_label(fmt, txt)}」——"
+                    "去掉自动编号，或删掉文字里的编号", anchor)
+
+    guard("标题挂列表编号", head_list_pass)
+
+    def font_pass():
+        """同一类段落里字体不止一种（中文一套、西文与数字一套各算各的）。按生效格式算（直写 →
+        样式链 → 文档默认值 → 主题），只看前置页、目录区与正文区——封面区的设计字体是刻意的；
+        skip_titles 里的节整节不查。少数那种字体不足 _FONT_MIX_MIN 个字不出声。"""
+        cache: dict = {}
+        cover, front, toc, rest = _split_regions(_layout_blocks(doc), doc)
+        scope["font_cover"] = len(cover)
+        tally: dict = {}    # (类, 槽, 字体) -> [字数, 第一处段落]
+        in_skip = False
+        for top in list(front) + list(toc) + list(rest):
+            if top.tag == qn("w:p") and _is_head_style(_style_name(top, doc)):
+                t = _el_text(top).strip()
+                in_skip = bool(skip_titles) and any(_chap_match(t, s) for s in skip_titles)
+                if in_skip:
+                    scope["font_skipped"] = scope.get("font_skipped", 0) + 1
+            if in_skip:
+                continue
+            for p in ([top] if top.tag == qn("w:p") else list(top.iter(qn("w:p")))):
+                sname = _style_name(p, doc)
+                spot = _font_spot(sname, next(p.iterancestors(qn("w:tbl")), None) is not None)
+                for r in p.iter(qn("w:r")):
+                    if next(r.iterancestors(qn("w:p")), None) is not p:
+                        continue    # 文本框里另起段落的 run 不重复算
+                    text = "".join(t.text or "" for t in r.findall(qn("w:t")))
+                    ea, asc = _run_face(r, p, doc, cache)
+                    for slot, face, pat in (("ea", ea, _CJK_CHARS), ("asc", asc, _LATIN_CHARS)):
+                        n = len(pat.findall(text))
+                        if face and n:
+                            rec = tally.setdefault((spot, sname, slot), {})
+                            if face not in rec:
+                                rec[face] = [0, p]
+                            rec[face][0] += n
+        for (spot, sname, slot), rec in tally.items():
+            fonts = sorted(rec.items(), key=lambda kv: -kv[1][0])
+            if len(fonts) < 2 or fonts[1][1][0] < _FONT_MIX_MIN:
+                continue
+            where, anchor = para_where(fonts[1][1][1])
+            add("font_mixed", "疑似", where, f"{spot}{('中文字体' if slot == 'ea' else '西文字体')}不止一种",
+                "、".join(f"{face} {n} 字" for face, (n, _) in fonts)
+                + "——同一类段落里字体该统一；素材拷入的段落常带着原来的字体（重新合册会把节内容里的"
+                  "直写字体归一到版式；格式件与封面自带的字体不用动）", anchor)
+
+    guard("字体混用", font_pass)
     return out
 
 
@@ -6404,7 +7822,15 @@ def inspect_work(work, scope=None) -> list[dict]:
             scope.setdefault("skipped", []).append(
                 ("整本对账", f"{book.name} 认不出属于哪一册（多册工作区、文件名里的册名与目录树对不上），"
                               "「整本比节文件旧」与「批注数对账」两项没查"))
-        fs = inspect_docx(book, totals=totals, scope=scope)
+        # 挂了格式件编号的节不查字体混用：招标原件自带的字体不是问题（与合册的豁免同一份名单）
+        skip: set = set()
+        try:
+            op = work / "outline" / "tender-response-docs.md"
+            if op.is_file():
+                skip = ff_tpl_leaves(work, op.read_text(encoding="utf-8", errors="replace"), vol or None)
+        except Exception:  # noqa: BLE001
+            skip = set()
+        fs = inspect_docx(book, totals=totals, scope=scope, skip_titles=skip or None)
         fs += _book_recon(book, secs)
         findings += fs
     scope["totals"] = len(totals)
@@ -6452,7 +7878,9 @@ def _scope_text(scope: dict) -> str:
     if scope.get("totals"):
         parts.append(f"总价前后一致（{scope['totals']} 处）")
     parts.append(f"图片 {scope.get('images', 0)} 张（拉伸、超宽、损坏、分辨率）")
-    parts.append("文字（内部对账编号、占位写法、域报错、行距、修订痕迹）")
+    parts.append("文字（内部对账编号、占位写法、域报错、行距、修订痕迹、标题挂列表编号、字体混用）")
+    if scope.get("font_skipped"):
+        parts.append(f"字体混用（格式件节 {scope['font_skipped']} 个未查——招标原件自带的字体）")
     parts.append("文档属性")
     if scope.get("comments"):
         parts.append(f"批注 {scope['comments']} 条")
@@ -6460,7 +7888,7 @@ def _scope_text(scope: dict) -> str:
     return "；".join(parts)
 
 
-_BULK_KINDS = ("image_wide", "image_lowres", "image_stretch", "table_narrow", "table_wide")
+_BULK_KINDS = ("image_wide", "image_lowres", "image_stretch", "table_narrow", "table_wide", "heading_list")
 
 
 def _drop_file(f: dict, multi: bool) -> str:
@@ -9948,7 +11376,7 @@ def main() -> None:
                          "要求」节里招标写明的项优先于公司版式，没写的项照旧；由模型接线，用户不感知")
     sp.add_argument("--number-figures", action="store_true",
                     help="合册收尾给图题编「图<章号>-<章内序号>」（按 Figure/Table Caption "
-                         "样式识别，前置区不编号并点名；正文引用对账一并出）")
+                         "样式识别，表题不参与也不占序号；前置区不编号并点名；正文引用对账一并出）")
     sp.add_argument("--allow-format-change", default="",
                     help="用户已在对话里明确同意改表格式的节名，逗号分隔（节文件名主干）——"
                          "格式件保真核对对这些节放行；擅自改招标格式件是废标级红线，无用户同意不得使用")

@@ -2,9 +2,9 @@
 name: tender-docx
 display_name: 灵燕标书·整本交付
 display_name_en: Bid Assembly & Delivery
-description: "标书文档检查与整本交付：单独检查投标文件——查内容缺失、前后矛盾、金额验算，出文字结论加一张表；把逐节写好的正文自动编号合成整本 Word，实测目录页码，处理格式件前置分页与导出检查，输出收尾汇报；也管理公司版式——用户说「以后都按这个样式」时，把 Word 版历史标书读成版式规格表、确认后登记，后面的标书自动按它出，改版式用对话修订。只适用于招投标相关文档（标书、投标文件、响应文件）；与招投标无关的文档（总结报告、合同、通知等）的排版调整与格式统一不适用。适用于：单独检查投标文件、检查 Word 有没有缺失或前后矛盾、金额验算、文档检查，合成整本、合成整本 Word、生成最终 Word、编章节页码、目录页码、导出 PDF、交付前检查、按公司标书样式出稿、版式读取、登记公司版式。"
+description: "标书文档检查与整本交付（各节正文写好之后的环节；从招标文件做出整本标书由入口技能接手）：单独检查投标文件——查内容缺失、前后矛盾、金额验算，出文字结论加一张表；把逐节写好的正文自动编号合成整本 Word，实测目录页码，处理格式件前置分页与导出检查，输出收尾汇报；也管理公司版式——用户说「以后都按这个样式」时，把 Word 版历史标书读成版式规格表、确认后登记，后面的标书自动按它出，改版式用对话修订。只适用于招投标相关文档（标书、投标文件、响应文件）；与招投标无关的文档（总结报告、合同、通知等）的排版调整与格式统一不适用。适用于：单独检查投标文件、检查 Word 有没有缺失或前后矛盾、金额验算、文档检查，正文写好后合成整本、合成整本 Word、生成最终 Word、编章节页码、目录页码、导出 PDF、交付前检查、按公司标书样式出稿、版式读取、登记公司版式。还没开始写、要把招标文件做成一本能递交的标书（用户常说「把标书／响应文件整理成一本 Word」「做一份能直接递交的投标文件」）时由入口技能从头接手，本技能不接。"
 description_zh: "标书交付环节：把逐节写成的正文合成整本 Word——章节编号与目录页码由整本自动生成，待办批注原样保留，导出「标题→页码」对照供评分索引表回填；内容要改回各节文件改，再生成一次整本。收尾逐条点名待办批注、素材异议与导出提醒，交付物口径=整本 Word 文档。"
-description_en: "Bid assembly stage: assemble section docx files into the final numbered volume with measured TOC page numbers, migrate pending comments, export a heading-to-page map, and deliver the closing report."
+description_en: "Bid assembly stage, after the sections are written: assemble section docx files into the final numbered volume with measured TOC page numbers, migrate pending comments, export a heading-to-page map, and deliver the closing report. Requests that start from a tender document and should produce a complete submittable bid (users say things like 'turn the tender or response file into one Word document' or 'make a bid document ready to submit') go to the entry skill from the start; this skill does not take them."
 examples_zh:
   - "把各节合成整本并生成目录页码"
   - "合成整本 Word 后导出 PDF 预览"
@@ -13,7 +13,7 @@ examples_en:
   - "Assemble all sections into the final volume with TOC page numbers"
   - "Export a PDF preview of the final Word document"
   - "Check pending comments before delivery"
-version: 2.7.3
+version: 2.8.0
 author: 灵燕智能
 ---
 
@@ -27,7 +27,7 @@ author: 灵燕智能
 `work/body/<节>.docx`、`work/body/写作指引.md`、`work/body/关键事实与承诺.md`
 是合册输入；节未全部完成 → 载入 tender-writing 回到第五步。`work/review/`
 评审台与 G6 校验结果应在合册前刷新过（见 @tender-writing-suite/references/stage-gates.md
-G6 条）。
+G6 条）；合册回显「先跑全局校验」时照办。
 
 ## 第七步：合册整本
 
@@ -60,7 +60,9 @@ python3 tender-docx/scripts/docx_toolkit.py inspect --work work     # 整本检�
 
 **终稿字体固化（合册固定执行）**：theme 东亚字形补显式 + 样式层归一 + run 级
 剥主题字体属性并固化 eastAsia——模板会被 skill 更新覆盖、拷入的历史标书 run 里
-主题字体属性会顶掉显式设置，合册收尾统一固化，字体不一致不出现在交付稿里；回显 `[字体固化]` 一行。
+主题字体属性会顶掉显式设置，合册收尾统一固化。节内容里直写的杂字体（素材拷入的
+微软雅黑/等线）归一到版式给这个位置定的字体，封面节与格式件节不动；标题段直挂的
+列表编号（导航窗格里的圆点）一并剥除——回显 `[字体固化]` `[标题编号]` 两行。
 
 版式：缺省用登记的公司版式（没登记用内置基准模板 `templates/base-template.docx`），
 建节与合册回显 `[版式]` 一行点名用的是哪份。**招标明文排版要求是义务**：`work/analysis/
@@ -78,8 +80,8 @@ requirements-format.md` 有「四、明文排版要求」节时，建节与合�
 ## 版式与图片工具
 
 - **页数压缩** `compact --docx <file> [--line-pt 22]`：正文段固定行距（exact）。
-  大字号段（字号×1.2 超行距）、含图段、目录段保护常开不可关——exact 行距会把
-  36pt 封面标题压扁、图片裁成一条，靠保护跳过而非事后补救。表格与页眉页脚不动。
+  大字号段、含图段、目录段受保护不可关（exact 行距会压扁 36pt 封面标题、把图裁成
+  一条）。表格与页眉页脚不动。
 - **图片方向核对** `image-scan --docx <file>`：导出全部内嵌图片的缩略图网格
   （带序号），人眼扫一遍核方向——证件方向自动判定不可靠；发现错向记序号，
   `image-rotate --docx <file> --index N --deg 90|180|270` 就地旋转（自动按新
@@ -167,19 +169,21 @@ python3 tender-docx/scripts/docx_toolkit.py layout-forget                    # �
 
 ## 收尾汇报
 
+- **递交前自检置顶**：全局校验的〔递交前自检〕块原样放最前——红灯逐条（缺的材料向
+  用户点名）、人工核对清单（签字盖章、密封、份数这类脚本核不了的）原样列出；没跑过
+  全局校验的先补跑；
 - 各节完成情况、未写节及原因、整本 Word 文档（回显 `[交付文件]` 的路径按可点击的文件链接
   给出，有几册给几个）——**对话口径=整本 Word 文档，不说「合册」**（reply-style 硬规则 9）；
 - **待办批注逐条点名**（缺什么/要用户定什么）；素材异议点名（节名 + 不符点 +
   建议）；图示计划 vs 实际产出对账；
 - **文档检查表**：把 `inspect --work` 的表原样贴给用户（金额、版式、批注对账这几类），
-  说明本次只读、未改文件，请用户定哪些要修——用户说修才回节文件改、重新生成整本；
-  招标有明文排版要求的把格式合规对照表一并贴上；
+  请用户定哪些要修——用户说修才回节文件改、重新生成整本；招标有明文排版要求的把
+  格式合规对照表一并贴上；
 - **沉淀建议**（口径见 @tender-writing-suite/references/reply-style.md，只列
   清单不擅动库）；
-- **导出提醒（必报）**：交付 PDF 用 Word/WPS 导出（目录域自动刷新）；
-  LibreOffice 导出的 PDF 宋体被换黑体，只作内部预览。
-- **不自动生成 PDF 交付稿**：终稿前通常还要人工调整，PDF 由用户定稿后从 Word/WPS 导出；
-  `toc-pages --pdf` 的预览仅内部测页码用。
+- **导出提醒（必报）**：不自动生成 PDF 交付稿——终稿前通常还要人工调整；交付 PDF 由
+  用户定稿后从 Word/WPS 导出（目录域自动刷新），LibreOffice 导出的宋体被换黑体、只作
+  内部预览（`toc-pages --pdf` 的预览即此类）。
 
 ## 链尾
 

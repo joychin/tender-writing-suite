@@ -173,10 +173,24 @@ E111 列宽登记与修订：生效清单点名、「还没接上」摘除、--s
     「未发现稳定习惯」回内置
 E112 列宽应用与往返：登记「均分」后自建表等宽（内容分配让位）、样张读回与登记一致、
     「未发现稳定习惯」回内置按内容分配（阴性对照）
+
+第 25 批 合册收尾：标题剥列表编号、节内容直写字体归一（2026-12-04 真机：35 节的技术标，
+导航窗格里 5 条标题带圆点，正文与表格里几百个 run 直写着微软雅黑/等线——素材拷入的标题段带着
+pPr/numPr 与 run 级字体，copy-from 的回显写着「标题类编号由合册剥除」而合册并没做）
+E131 标题段直挂的列表编号合册剥除（章标题、降级的章标题、小标题；连带拷入的列表缩进；正文列表照留；
+    numId=0 的显式取消不动；标题样式自带自动编号时剥完显式关掉）
+E132 节内容的 run 直写字体归一到版式给这个位置定的字体（正文/各级标题/表格各按各的；超链接里的 run 与
+    段落标记一并；西文槽只动挂着中文字体名的；公司封面与挂了格式件编号的节不进归一）
+E133 inspect 两项：标题挂列表编号、同一类段落里字体混用（只读不拦；合册修过的整本不出声）
+E134 --number-figures 只编图题（表题逐字不动、不占图序号；改前表题被套「图」前缀、图被挤号）
+E135 三层目录合册：章标题层级跟树深（二级章二级、三级章三级、节内小标题四级）、编号不变、目录域 1-3
+E136 合册前置提醒：全局校验结果缺失／不是全局模式／比节文件旧时印一行提醒（不拦、退出码 0），齐全时不印
+E137 内置标题族不带斜体（基准模板／用户模板缺样式时的补建／合册成品；改前四级标题继承 python-docx 默认模板的斜体）
 """
 import io
 import itertools
 import json
+import math
 import os
 import re
 import shutil
@@ -5515,6 +5529,1058 @@ def e130():
     check("E130o2 回显里的 [交付文件] 是 work/ 上一级的绝对路径", f"[交付文件] {real_book}" in out, out[-300:])
 
 
+# ---------------------------------------------------------------- 第 25 批 合册收尾：标题剥列表编号、节内容直写字体归一
+#
+# 2026-12-04 真机（35 节的技术标）：导航窗格里 5 条标题带圆点，正文与表格里几百个 run 直写着微软雅黑/
+# 等线。根因：素材拷入的标题段带着 pPr/numPr 与 run 级字体，合册的 _restyle_all 只改样式不剥编号、
+# _solidify_fonts 只填缺失不覆盖直写——而 copy-from 的回显早就写着「标题类编号由合册剥除」。
+
+
+def _list_def(d, num_id: int, fmt: str = "bullet"):
+    """往编号部件加一个单级列表定义（素材原件拷来的项目符号／编号列表都是这个形态）。"""
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+
+    numbering = d.part.numbering_part.element
+    label = "•" if fmt == "bullet" else "%1."
+    abs_el = parse_xml(
+        f'<w:abstractNum {nsdecls("w")} w:abstractNumId="{num_id}"><w:multiLevelType w:val="singleLevel"/>'
+        f'<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/><w:lvlText w:val="{label}"/>'
+        '<w:lvlJc w:val="left"/><w:pPr><w:ind w:left="420" w:hanging="210"/></w:pPr></w:lvl></w:abstractNum>')
+    first_num = numbering.find(qn("w:num"))
+    if first_num is not None:
+        first_num.addprevious(abs_el)
+    else:
+        numbering.append(abs_el)
+    numbering.append(parse_xml(
+        f'<w:num {nsdecls("w")} w:numId="{num_id}"><w:abstractNumId w:val="{num_id}"/></w:num>'))
+
+
+def _list_on(p, num_id: int, ind: bool = True):
+    """给段落直挂列表编号（num_id=0 是显式「取消编号」），可连带拷入的列表缩进。"""
+    ppr = p._p.get_or_add_pPr()
+    npr = ppr.get_or_add_numPr()
+    npr.get_or_add_ilvl().val = 0
+    npr.get_or_add_numId().val = num_id
+    if ind:
+        ind_el = ppr.get_or_add_ind()
+        ind_el.set(qn("w:left"), "420")
+        ind_el.set(qn("w:hanging"), "210")
+
+
+def _styled(d, name: str, contains: str = ""):
+    """文档正文里第一个挂这个样式、文字含 contains 的段。"""
+    for p in d.paragraphs:
+        try:
+            nm = p.style.name if p.style is not None else ""
+        except Exception:  # noqa: BLE001
+            nm = ""
+        if nm == name and contains in p.text:
+            return p
+    return None
+
+
+def _font_rpr(rpr, ea=None, asc=None):
+    """给 rPr 直写字体：ea 写 eastAsia，asc 写 ascii/hAnsi。只给 asc 是真机形态——
+    rFonts 只有西文槽、缺 eastAsia。"""
+    rf = rpr.find(qn("w:rFonts"))
+    if rf is None:
+        rf = OxmlElement("w:rFonts")
+        rpr.insert(0, rf)
+    if ea:
+        rf.set(qn("w:eastAsia"), ea)
+    if asc:
+        rf.set(qn("w:ascii"), asc)
+        rf.set(qn("w:hAnsi"), asc)
+
+
+def _font_run(run, ea=None, asc=None):
+    _font_rpr(run._element.get_or_add_rPr(), ea, asc)
+
+
+def _font_hyperlink(p, text, url, d, ea, asc):
+    """超链接里的 run 直写字体（p.runs 够不着的那一类）。"""
+    hyperlink(p, text, url, d)
+    _font_rpr(p._p.findall(qn("w:hyperlink"))[-1].find(qn("w:r")).get_or_add_rPr(), ea, asc)
+
+
+def _runs_in(path):
+    """整本正文里带 rFonts 的全部 run（元素级，超链接里的也算）：[(文字, eastAsia, ascii)]。"""
+    d = Document(str(path))
+    out = []
+    for r in d.element.body.iter(qn("w:r")):
+        rpr = r.find(qn("w:rPr"))
+        rf = rpr.find(qn("w:rFonts")) if rpr is not None else None
+        if rf is not None:
+            out.append(("".join(t.text or "" for t in r.findall(qn("w:t"))),
+                        rf.get(qn("w:eastAsia")), rf.get(qn("w:ascii"))))
+    return out
+
+
+def _run_face(runs, contains):
+    """文字含 contains 的那个 run 的 (eastAsia, ascii)；没有给 (None, None)。"""
+    return next(((ea, asc) for t, ea, asc in runs if contains in t), (None, None))
+
+
+def _pmark_rpr(p):
+    """段落标记（¶）的 rPr，没有就建（pPr 的最后一个子元素）。"""
+    ppr = p._p.get_or_add_pPr()
+    rpr = ppr.find(qn("w:rPr"))
+    if rpr is None:
+        rpr = OxmlElement("w:rPr")
+        ppr.append(rpr)
+    return rpr
+
+
+def _mark_ea(path, contains):
+    """文字含 contains 的那段，段落标记（¶）直写的 eastAsia。"""
+    for p in Document(str(path)).paragraphs:
+        if contains in p.text:
+            rpr = p._p.pPr.find(qn("w:rPr")) if p._p.pPr is not None else None
+            rf = rpr.find(qn("w:rFonts")) if rpr is not None else None
+            return rf.get(qn("w:eastAsia")) if rf is not None else None
+    return None
+
+
+def _bare(t: str) -> str:
+    """整本里的标题去掉合册写死的编号前缀（「第一章　」「1.1　」）。"""
+    return re.sub(r"^[\d.第章一二三四五六七八九十百\u3000\s]+", "", t)
+
+
+def _is_head(name: str) -> bool:
+    return bool(re.match(r"(?i)^(heading|标题)\s*\d$", name or ""))
+
+
+def _heads(path):
+    """成品里标题样式的段落 [(样式名, 文字, 段落)]。"""
+    out = []
+    for p in Document(str(path)).paragraphs:
+        try:
+            nm = p.style.name if p.style is not None else ""
+        except Exception:  # noqa: BLE001
+            nm = ""
+        if _is_head(nm):
+            out.append((nm, p.text.strip(), p))
+    return out
+
+
+def _num_id(p):
+    """段落直挂的编号号（没有 numPr 给 None；显式取消给 0）。"""
+    npr = p._p.pPr.numPr if p._p.pPr is not None else None
+    return npr.numId.val if npr is not None and npr.numId is not None else None
+
+
+def _list_ind(p):
+    """段落直写的列表缩进 (left, hanging)。"""
+    ind = p._p.pPr.ind if p._p.pPr is not None else None
+    return ((ind.get(qn("w:left")), ind.get(qn("w:hanging"))) if ind is not None else (None, None))
+
+
+def _body_lists(path) -> int:
+    """整本里挂着列表编号的非标题段数（正文里该有的项目符号）。"""
+    n = 0
+    for p in Document(str(path)).paragraphs:
+        try:
+            nm = p.style.name if p.style is not None else ""
+        except Exception:  # noqa: BLE001
+            nm = ""
+        if _num_id(p) and not _is_head(nm):
+            n += 1
+    return n
+
+
+def _cover_font_doc(name):
+    """封面文字直写了设计字体的历史标书（公司封面的常态）：封面标题方正小标宋、落款楷体；
+    第二节是正文（宋体），够 layout-read 读出一张规格表。"""
+    from docx.enum.section import WD_SECTION_START
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+    d = _doc()
+    normal = d.styles["Normal"]
+    normal.font.name = "Times New Roman"
+    normal.element.get_or_add_rPr().get_or_add_rFonts().set(qn("w:eastAsia"), "宋体")
+    normal.font.size = Pt(12)
+    normal.paragraph_format.line_spacing = 1.5
+    normal.paragraph_format.space_before = Pt(0)
+    normal.paragraph_format.space_after = Pt(0)
+    for t, ea, pt in (("测试科技股份有限公司", "方正小标宋简体", 26), ("二〇二六年九月", "楷体", 14)):
+        p = d.add_paragraph()
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _run_fmt(p.add_run(t), ea, pt)
+    d.add_section(WD_SECTION_START.NEW_PAGE)
+    for _ in range(3):
+        d.add_paragraph(_LSENT2)
+    p = WORK / f"{name}.docx"
+    d.save(str(p))
+    return p
+
+
+def e131():
+    """标题段直挂的列表编号，合册剥除。素材拷入的标题带着 pPr/numPr，导航窗格与 F9 刷新后的目录里
+    这一条会带圆点；copy-from 的回显写着「标题类编号由合册剥除」，改前合册并没有做。"""
+    outline = "# 响应文件：投标文件\n## 目录\n- 目录\n- 乙节\n- 丙章\n  - 丁节\n"
+    work, _ = make_work("w-headnum", outline)
+    for leaf, blocks in (("乙节", [{"text": "小标题一", "style": "h2"}, {"text": "这一节的内容说明。"},
+                                   {"text": "小标题零", "style": "h2"}, {"text": "这一节的内容说明。"}]),
+                         ("丁节", [{"text": "小标题二", "style": "h2"}, {"text": "这一节的内容说明。"},
+                                   {"text": "小标题三", "style": "h3"}, {"text": "这一节的内容说明。"}])):
+        code, out = tk("create", work / "body" / f"{leaf}.docx", "--title", leaf,
+                       "--body", body(f"b-headnum-{leaf}", blocks))
+        assert code == 0, out
+    # 对照组：同一份工作区不注缺陷——除了剥编号，标题的文字与样式不许有任何变化
+    ctl = Path(str(work) + "-ctl")
+    shutil.copytree(work, ctl)
+    code, out = tk("assemble", "--work", ctl)
+    assert code == 0, out
+    ctl_heads = [(nm, t) for nm, t, _ in _heads(books(ctl)[0])]
+    # 注缺陷：章标题（一级、合册后降成二级的都有）、小标题直挂项目符号，连带拷入的列表缩进
+    d = Document(str(work / "body" / "乙节.docx"))
+    _list_def(d, 91)
+    _list_on(_styled(d, "Heading 1", "乙节"), 91)
+    _list_on(_styled(d, "Heading 2", "小标题一"), 91)
+    _list_on(_styled(d, "Heading 2", "小标题零"), 0, ind=False)   # 显式取消编号：不是列表，不动
+    _list_on(d.add_paragraph("列表项甲：正文里该有的项目符号。"), 91)
+    d.save(str(work / "body" / "乙节.docx"))
+    d = Document(str(work / "body" / "丁节.docx"))
+    _list_def(d, 91)
+    _list_on(_styled(d, "Heading 1", "丁节"), 91)
+    _list_on(_styled(d, "Heading 2", "小标题二"), 91)
+    _list_on(_styled(d, "Heading 3", "小标题三"), 91)
+    for t in ("列表项乙。", "列表项丙。"):
+        _list_on(d.add_paragraph(t), 91)
+    d.save(str(work / "body" / "丁节.docx"))
+    code, out = tk("assemble", "--work", work)
+    assert code == 0, out
+    vol = books(work)[0]
+    got = {_bare(t): p for _, t, p in _heads(vol)}
+    stripped = ["乙节", "丁节", "小标题一", "小标题二", "小标题三"]
+    check("E131a 章标题（一级与降级的）和小标题直挂的项目符号全剥掉，连带拷入的列表缩进",
+          all(t in got and _num_id(got[t]) is None and _list_ind(got[t]) == (None, None) for t in stripped),
+          f"{[(t, _num_id(got[t]) if t in got else '缺', _list_ind(got[t]) if t in got else '') for t in stripped]}")
+    check("E131b numId=0（显式取消编号）的标题原样留着", "小标题零" in got and _num_id(got["小标题零"]) == 0)
+    check("E131c 正文里该有的项目符号一处不少", _body_lists(vol) == 3, f"正文列表段 {_body_lists(vol)} 处")
+    check("E131d 除了剥编号，标题的文字与样式与对照组逐字相同",
+          [(nm, t) for nm, t, _ in _heads(vol)] == ctl_heads,
+          f"{[(nm, t) for nm, t, _ in _heads(vol)]} vs {ctl_heads}")
+    check("E131e 回显点名剥了几处", "列表编号" in out and "5" in out, out[-400:])
+    # 标题样式自带自动编号（用户模板把多级列表挂在标题样式上）：剥掉直挂的项目符号后要把样式的编号
+    # 显式关掉——不然一剥反而冒出样式的编号，跟合册写死的字面编号重号；没直挂过的标题不碰
+    work2, _ = make_work("w-headnum2", "# 响应文件：投标文件\n## 目录\n- 目录\n- 乙节\n")
+    sec = work2 / "body" / "乙节.docx"
+    code, out = tk("create", sec, "--title", "乙节", "--body", body("b-headnum2", [
+        {"text": "小标题一", "style": "h2"}, {"text": "内容说明。"}, {"text": "小标题二", "style": "h3"},
+        {"text": "内容说明。"}, {"text": "小标题三", "style": "h3"}, {"text": "内容说明。"}]))
+    assert code == 0, out
+    d = Document(str(sec))
+    _list_def(d, 92, fmt="decimal")
+    d.styles["Heading 3"].element.get_or_add_pPr().get_or_add_numPr().get_or_add_numId().val = 92
+    tpl = WORK / "标题样式带自动编号-模板.docx"
+    d.save(str(tpl))
+    d = Document(str(sec))
+    _list_def(d, 91)
+    _list_on(_styled(d, "Heading 3", "小标题二"), 91)
+    d.save(str(sec))
+    code, out = tk("assemble", "--work", work2, "--template", tpl)
+    assert code == 0, out
+    got2 = {_bare(t): _num_id(p) for _, t, p in _heads(books(work2)[0])}
+    check("E131f 标题样式自带自动编号：剥掉直挂的编号后把样式带的显式关掉（numId=0），没直挂的不碰",
+          got2.get("小标题二") == 0 and got2.get("小标题一") is None and got2.get("小标题三") is None, f"{got2}")
+
+
+def e132():
+    """节内容的 run 直写字体归一。素材拷入的 run 带着微软雅黑/等线的直写字体——样式层归一了也压不住
+    （直写优先），只填缺失拦不住它。归一到版式给这个位置定的字体；封面节与格式件节不进归一。"""
+    # a. 没登记版式：归一到内置口径（正文宋体、标题黑体）
+    work, _ = make_work("w-runfont", "# 响应文件：投标文件\n## 目录\n- 目录\n- 甲节\n")
+    sec = work / "body" / "甲节.docx"
+    code, out = tk("create", sec, "--title", "甲节", "--body", body("b-runfont", [
+        {"text": "小标题", "style": "h2"}, {"text": "引擎建的正文段，不带直写字体。"},
+        {"type": "table", "header": ["岗位", "人数"], "rows": [["项目经理", "1"]]}]))
+    assert code == 0, out
+    d = Document(str(sec))
+    p = d.add_paragraph()
+    _font_run(p.add_run("素材拷入的雅黑段落文字"), "微软雅黑", "微软雅黑")
+    _font_run(p.add_run("素材拷入的等线段落文字"), "等线", "Arial")
+    _font_run(p.add_run("西文槽挂着宋体的数字 123"), None, "宋体")
+    _font_run(p.add_run('代码片段 {"key": 1}'), None, "Consolas")
+    _font_rpr(_pmark_rpr(p), "微软雅黑")   # 段落标记（¶）的直写字体
+    _font_hyperlink(p, "超链接里的等线文字", "https://example.com/x", d, "等线", "等线")
+    _font_run(_styled(d, "Heading 2", "小标题").runs[0], "等线", "等线")   # 标题的直写字体写在首个 run 上（合册重写标题文字只留首个 run 的格式）
+    _font_run(d.tables[0].cell(1, 0).paragraphs[0].add_run("（雅黑）"), "微软雅黑", "微软雅黑")
+    d.save(str(sec))
+    code, out = tk("assemble", "--work", work)
+    assert code == 0, out
+    vol = books(work)[0]
+    runs = _runs_in(vol)
+    dx = xml(vol, "word/document.xml")
+    check("E132a 杂字体一个不剩：正文/表格/标题/超链接里的 run 与段落标记全归一到内置口径",
+          re.search(r'w:(?:eastAsia|ascii|hAnsi)="(?:微软雅黑|等线|楷体)"', dx) is None
+          and all(ea in ("宋体", "黑体") for _, ea, _ in runs)
+          and _run_face(runs, "雅黑段落") == ("宋体", "Times New Roman")
+          and _run_face(runs, "超链接里") == ("宋体", "Times New Roman")
+          and _run_face(runs, "小标题") == ("黑体", "黑体")
+          and _run_face(runs, "（雅黑）") == ("宋体", "Times New Roman")
+          and _mark_ea(vol, "雅黑段落") == "宋体",
+          f"{[r for r in runs if r[0] and ('素材' in r[0] or '超链接' in r[0] or '小标题' in r[0] or '雅黑' in r[0])]} "
+          f"标记={_mark_ea(vol, '雅黑段落')} {re.findall(r'<w:rFonts [^>]*(?:微软雅黑|等线)[^>]*>', dx)[:3]}")
+    check("E132b 西文槽只动挂着中文字体名的：Arial 原样留着，等宽字体不动，缺 eastAsia 照旧补",
+          _run_face(runs, "等线段落") == ("宋体", "Arial")
+          and _run_face(runs, "数字 123") == ("宋体", "Times New Roman")
+          and _run_face(runs, "代码片段") == ("宋体", "Consolas")
+          and "直写字体归一" in out, f"{[r for r in runs if r[0] and ('等线' in r[0] or '数字' in r[0] or '代码' in r[0])]} {out[-300:]}")
+    # c. 登记了版式：归一到版式给「这个位置」定的字体——正文、各级标题、表格各按各的；
+    #    引擎自己按表格口径写的字不许被正文字体盖掉（一律盖成两族的做法在这里出错）
+    home, spec, out, code = _adopt("归一版式", _plain_doc("归一版式源"),
+                                   "正文字体=中文仿宋、西文 Times New Roman",
+                                   "标题二级=中文黑体、西文 Arial｜小四（12 磅）｜左",
+                                   "表格文字=中文楷体｜五号（10.5 磅）｜左")
+    assert code == 0, out
+    work = _lay_work("归一版式", home, "# 响应文件：投标文件\n## 目录\n- 目录\n- 建设背景\n", [("建设背景", [
+        {"text": "小节标题", "style": "h2"}, {"text": _LSENT2},
+        {"type": "table", "header": ["岗位", "人数"], "rows": [["项目经理", "1"]]}])])
+    sec = work / "body" / "建设背景.docx"
+    d = Document(str(sec))
+    p = d.add_paragraph()
+    _font_run(p.add_run("素材拷入的段落文字"), "微软雅黑", "微软雅黑")
+    _font_run(_styled(d, "Heading 2", "小节标题").runs[0], "等线", "等线")
+    _font_run(d.tables[0].cell(1, 0).paragraphs[0].add_run("（杂字）"), "等线", "等线")
+    d.save(str(sec))
+    code, out = tk("assemble", "--work", work, env=_LE(home))
+    assert code == 0, out
+    runs = _runs_in(books(work)[0])
+    check("E132c 归一到版式给这个位置定的字体：正文仿宋、二级标题黑体／Arial、表格楷体，引擎自己的表格字不被盖",
+          _run_face(runs, "素材拷入的段落") == ("仿宋", "Times New Roman")
+          and _run_face(runs, "小节标题") == ("黑体", "Arial")
+          and _run_face(runs, "（杂字）") == ("楷体", "Times New Roman")
+          and _run_face(runs, "项目经理") == ("楷体", "Times New Roman"),
+          f"{[r for r in runs if r[0] and ('素材' in r[0] or '小节标题' in r[0] or '杂字' in r[0] or '项目经理' in r[0])]}")
+    # d. 公司封面（登记时从历史标书提取的整页封面）不进归一：设计字体原样；同册正文节照常
+    src = _cover_font_doc("封面字体源")
+    home, spec, out, code = _adopt("封面字体", src, source=src)
+    assert code == 0, out
+    work = _lay_work("封面字体", home, "# 响应文件：投标文件\n## 目录\n- 封面\n- 目录\n- 甲节\n",
+                     [("甲节", [{"text": _LSENT2}])])
+    sec = work / "body" / "甲节.docx"
+    d = Document(str(sec))
+    p = d.add_paragraph()
+    _font_run(p.add_run("素材拷入的雅黑段落文字"), "微软雅黑", "微软雅黑")
+    d.save(str(sec))
+    code, out = tk("assemble", "--work", work, env=_LE(home))
+    assert code == 0, out
+    runs = _runs_in(books(work)[0])
+    check("E132d 公司封面的设计字体原样留着，同一本里正文节的杂字体照常归一",
+          _run_face(runs, "测试科技股份") == ("方正小标宋简体", "Times New Roman")
+          and _run_face(runs, "二〇二六年九月") == ("楷体", "Times New Roman")
+          and _run_face(runs, "雅黑段落") == ("宋体", "Times New Roman"),
+          f"{[r for r in runs if r[0] and ('测试' in r[0] or '二〇' in r[0] or '雅黑' in r[0])]}")
+    # e. 挂了格式件编号的节不进归一（红线：格式件只拷不改）；同册的普通节照常
+    work, tender = _fmt_work("w-fmtfont")
+    sec_t = work / "body" / "评分索引表.docx"
+    d = Document(str(sec_t))
+    for p in [p for p in d.paragraphs] + [p for t in d.tables for row in t.rows for c in row.cells for p in c.paragraphs]:
+        for r in p._p.iter(qn("w:r")):
+            _font_rpr(r.get_or_add_rPr(), "仿宋", "仿宋")   # 招标原件自带的字体
+    d.save(str(sec_t))
+    d = Document(str(work / "body" / "封面.docx"))
+    _font_run(d.paragraphs[-1].add_run("封面落款"), "楷体", "楷体")
+    d.save(str(work / "body" / "封面.docx"))
+    op = work / "outline" / "tender-response-docs.md"
+    op.write_text(op.read_text(encoding="utf-8").replace("- 授权委托书\n", "- 授权委托书\n- 技术方案\n", 1), encoding="utf-8")
+    sec_n = work / "body" / "技术方案.docx"
+    code, out = tk("create", sec_n, "--title", "技术方案", "--body", body("b-fmtfont-n", [{"text": _LSENT2}]))
+    assert code == 0, out
+    d = Document(str(sec_n))
+    p = d.add_paragraph()
+    _font_run(p.add_run("素材拷入的雅黑段落文字"), "微软雅黑", "微软雅黑")
+    d.save(str(sec_n))
+    code, out = tk("assemble", "--work", work, "--allow-format-change", "其他资信资料,授权委托书")
+    assert code == 0, out
+    runs = _runs_in(books(work)[0])
+    check("E132e 挂了格式件编号的节不进归一：原件表的仿宋、封面节的字体原样；同册普通节照常归一，回显点名",
+          _run_face(runs, "评分因素") == ("仿宋", "仿宋") and _run_face(runs, "本表按评审细则")[0] == "仿宋"
+          and _run_face(runs, "封面落款")[0] == "楷体" and _run_face(runs, "雅黑段落") == ("宋体", "Times New Roman")
+          and "格式件" in out, f"{[r for r in runs if r[0] and ('评分' in r[0] or '本表' in r[0] or '封面' in r[0] or '雅黑' in r[0])]} {out[-500:]}")
+
+
+def e133():
+    """inspect 两项：标题挂列表编号（导航窗格与刷新后的目录带圆点）、同一类段落里字体混用。
+    只读不拦；合册修过的整本两项都不出声。"""
+    work, _ = make_work("w-insfont", "# 响应文件：投标文件\n## 目录\n- 目录\n- 甲节\n")
+    sec = work / "body" / "甲节.docx"
+    code, out = tk("create", sec, "--title", "甲节", "--body", body("b-insfont", [
+        {"text": "甲小标题", "style": "h2"}, {"text": "这一节的内容说明。"},
+        {"text": "1.1 乙小标题", "style": "h2"}, {"text": "这一节的内容说明。"},
+        {"text": "丙小标题", "style": "h2"}, {"text": "这一节的内容说明。"}]))
+    assert code == 0, out
+    code, out = ins(sec)
+    table = out.split("已检查：")[0]
+    check("E133a 干净的节文件两项都不出声，已检查范围点名这两项",
+          code == 0 and "项目符号" not in table and "字体不止一种" not in table
+          and "标题挂列表编号" in out and "字体混用" in out, out[-300:])
+    d = Document(str(sec))
+    _list_def(d, 91)
+    _list_def(d, 92, fmt="decimal")
+    _list_on(_styled(d, "Heading 2", "甲小标题"), 91)
+    _list_on(_styled(d, "Heading 2", "1.1 乙小标题"), 92)   # 自带编号又挂自动编号：重号
+    _list_on(_styled(d, "Heading 2", "丙小标题"), 92)       # 只挂自动编号、文字没自带编号：不算问题
+    p = d.add_paragraph()
+    _font_run(p.add_run("素材拷入的雅黑段落文字，够二十个字才会被点名的那种长度。"), "微软雅黑", "微软雅黑")
+    p = d.add_paragraph()
+    _font_run(p.add_run("西文槽挂宋体的编号 ABC-2026-001234 与数量 1234567890"), None, "宋体")
+    d.add_paragraph("编号 TS-2026-ABCDEFGH 与数量 1234567890")   # 不带直写字体：西文走正文字体
+    d.save(str(sec))
+    code, out = ins(sec)
+    table = out.split("已检查：")[0]
+    check("E133b 标题挂着项目符号被点名（确定），位置是那条标题",
+          code == 0 and "标题段挂着项目符号" in table and "甲小标题" in table and "确定" in table, table[-500:])
+    check("E133c 标题自带编号又挂自动编号点名重号；只挂自动编号的不出声",
+          "重号" in table and "丙小标题" not in table, table[-500:])
+    check("E133d 同一类段落里中文字体不止一种（宋体／微软雅黑）与西文字体不止一种各出一条疑似",
+          "中文字体不止一种" in table and "微软雅黑" in table and "西文字体不止一种" in table and "疑似" in table,
+          table[-600:])
+    vol = _assemble(work)
+    code, out = ins(vol)
+    table = out.split("已检查：")[0]
+    check("E133e 合册修过的整本两项都不出声", code == 0 and "项目符号" not in table and "字体不止一种" not in table,
+          table[-500:])
+    # 封面区的设计字体不算混用
+    d = _doc()
+    normal = d.styles["Normal"]
+    normal.font.name = "Times New Roman"
+    normal.element.get_or_add_rPr().get_or_add_rFonts().set(qn("w:eastAsia"), "宋体")
+    p = d.add_paragraph()
+    _run_fmt(p.add_run("封面上的设计字体，楷体，够二十个字的那种长度才不会被当成杂字体。"), "楷体", 22)
+    d.add_page_break()
+    for _ in range(2):
+        d.add_paragraph(_LSENT2)
+    path = WORK / "封面字体-不查.docx"
+    d.save(str(path))
+    code, out = ins(path)
+    check("E133f 封面区的设计字体不算混用", code == 0 and "字体不止一种" not in out.split("已检查：")[0],
+          out.split("已检查：")[0][-300:])
+
+
+# ---------------------------------------------------------------- 第 27 批 图注编号：表题不被套「图」前缀
+#
+# 2026-12-04 真机：assemble --number-figures 把 Table Caption 的表题也当图题，套出
+# 「图1-1　表1-1　…」双前缀，表题还占掉图序号。内置模板只建 Table Caption 一个样式，
+# image --caption 的题注也落在它上面——表题要按「紧邻表格」与「表<数字>」开头识别。
+
+def _mk_fig_tbl_work(name: str):
+    """两章各一节：第一章 = 图＋「表1-1」前缀表题的自建表＋无前缀表题的自建表；
+    第二章 = 一张图。表题与图题同章交错，验证表题不套「图」前缀、也不占图序号。"""
+    outline = "# 响应文件：投标文件\n## 目录\n- 目录\n- 项目理解\n- 实施保障\n"
+    work, _ = make_work(name, outline)
+    fig = WORK / "e124-fig.png"
+    if not fig.is_file():
+        code, out = tk("diagram", fig, "--kind", "data", "--spec",
+                       _spec_json("e134-spec", {"chart": "bar", "labels": ["A", "B"], "values": [1, 2]}))
+        assert code == 0, out
+    code, out = tk("create", work / "body" / "项目理解.docx", "--title", "项目理解",
+                   "--body", body("e134-项目理解", [
+                       {"text": _LSENT2},
+                       {"type": "table", "caption": "表1-1　主要设备清单",
+                        "header": ["设备", "数量"], "rows": [["标注终端", "12"]]},
+                       {"type": "table", "caption": "项目团队岗位配置",
+                        "header": ["岗位", "人数"], "rows": [["项目经理", "1"]]},
+                       {"text": _LSENT2}]))
+    assert code == 0, out
+    code, out = tk("create", work / "body" / "实施保障.docx", "--title", "实施保障",
+                   "--body", body("e134-实施保障", [{"text": _LSENT2}]))
+    assert code == 0, out
+    for leaf, cap in (("项目理解", "项目理解配图"), ("实施保障", "实施保障配图")):
+        code, out = tk("image", work / "body" / f"{leaf}.docx", "--img", fig, "--caption", cap)
+        assert code == 0, out
+    return work
+
+
+def e134():
+    """--number-figures 只编图题：表题（Table Caption 且紧邻表格或「表<数字>」开头）
+    逐字不动、不占图序号、不进「前置区图题」点名；回显点名表题不参与。"""
+    work = _mk_fig_tbl_work("w-figtbl")
+    code, out = tk("assemble", "--work", work, "--number-figures", env=_LE(NO_LAYOUT))
+    caps = _captions(books(work)[0])
+    check("E134a 两个表题逐字不变（不套「图」前缀——改前出「图1-1　表1-1　…」双前缀）",
+          code == 0 and "表1-1　主要设备清单" in caps and "项目团队岗位配置" in caps
+          and not any(c.startswith("图") and ("表" in c[:8]) for c in caps),
+          f"exit={code} caps={caps} out={out[-260:]}")
+    check("E134b 图题编 图1-1／图2-1（表题不占序号——改前第一章图题被表题挤成 图1-3）",
+          any(c.startswith("图1-1") and "项目理解配图" in c for c in caps)
+          and any(c.startswith("图2-1") and "实施保障配图" in c for c in caps),
+          f"caps={caps}")
+    check("E134c 回显点名表题不参与编号", "表题 2 处不参与编号" in out, out[-300:])
+
+
+_E135_OUTLINE = ("# 响应文件：投标文件\n\n## 目录\n- 目录\n- 技术部分材料\n  - 数据安全保障方案\n"
+                 "    - 数据加密处理\n    - 身份鉴别与访问控制\n  - 售后服务方案\n    - 服务响应时效\n- 售后承诺\n")
+
+
+def e135():
+    """三层目录（册→评分项章→要点节，评分驱动的形态）：合册后章标题层级跟树深——二级章二级、
+    三级章三级、要点节里的小标题四级；编号照旧（1.1／1.1.1／1.1.1.1）；静态目录条目三级、
+    目录域开关 1-3 级。改前树深 ≥2 的章一律排成二级，评分项与要点在版面和目录里同级。"""
+    work, _ = make_work("三层目录", _E135_OUTLINE, [])
+    for leaf in ("数据加密处理", "身份鉴别与访问控制", "服务响应时效", "售后承诺"):
+        code, out = tk("create", work / "body" / f"{leaf}.docx", "--title", leaf, "--body",
+                       body(f"三层-{leaf}", [{"text": _LSENT2}, {"text": "密钥管理", "style": "h2"}, {"text": _LSENT2}]))
+        assert code == 0, out
+    code, out = tk("assemble", "--work", work)
+    book = (books(work) or [None])[0]
+    d = Document(str(book)) if book else None
+    heads = [(p.style.name, p.text.strip()) for p in d.paragraphs if p.style.name.startswith("Heading")] if d else []
+    by_text = {txt.split("　")[-1].split(" ")[-1]: (sty, txt) for sty, txt in heads}
+    check("E135a 二级章二级标题、三级章（要点节）三级标题、章下小标题四级",
+          code == 0 and by_text.get("数据安全保障方案", ("", ""))[0] == "Heading 2"
+          and by_text.get("数据加密处理", ("", ""))[0] == "Heading 3"
+          and by_text.get("服务响应时效", ("", ""))[0] == "Heading 3"
+          and by_text.get("售后承诺", ("", ""))[0] == "Heading 1"
+          and any(s == "Heading 4" and "密钥管理" in x for s, x in heads),
+          f"exit={code} heads={heads} {out[-200:]}")
+    check("E135b 编号不变：章 1.1、要点节 1.1.1／1.2.1、要点节里的小标题 1.1.1.1",
+          by_text.get("数据安全保障方案", ("", ""))[1].startswith("1.1")
+          and by_text.get("数据加密处理", ("", ""))[1].startswith("1.1.1")
+          and by_text.get("服务响应时效", ("", ""))[1].startswith("1.2.1")
+          and any(x.startswith("1.1.1.1") for _s, x in heads), str(heads))
+    tocs = [(p.style.name, p.text.strip()) for p in d.paragraphs
+            if p.style.name.startswith("TOC") and p.text.strip()] if d else []
+    check("E135c 静态目录条目三级：评分项章在二级、要点节在三级",
+          any(s == "TOC 2" and "数据安全保障方案" in x for s, x in tocs)
+          and any(s == "TOC 3" and "数据加密处理" in x for s, x in tocs), str(tocs))
+    with zipfile.ZipFile(book) as z:
+        instr = " ".join(re.findall(r"<w:instrText[^>]*>([^<]*TOC[^<]*)", z.read("word/document.xml").decode("utf-8")))
+    check("E135d 目录域仍是 1-3 级", '\\o "1-3"' in instr, instr[:80])
+
+
+def e136():
+    """合册前置提醒（只提醒不拦）：work/review/check-result.json 不在、不是全局模式、或比最新节文件旧
+    → 印一行提醒；齐全且新 → 不印。12-02 真机整场没跑全局校验、9 处问题随成品交付，合册一声没吭。"""
+    work, _ = make_work("校验提醒", _E135_OUTLINE, ["数据加密处理", "身份鉴别与访问控制", "服务响应时效", "售后承诺"])
+    code, out = tk("assemble", "--work", work)
+    out_a = out
+    check("E136a 没有全局校验结果：印提醒（指明先跑哪条命令），合册照常（退出码 0）",
+          code == 0 and "⚠️ 没找到全局校验结果" in out and "check_writing.py --work work --json" in out
+          and (books(work) or [None])[0] is not None, f"exit={code} {out[:300]}")
+    res = work / "review" / "check-result.json"
+    res.write_text(json.dumps({"mode": "section", "issues": [], "warnings": []}), encoding="utf-8")
+    code, out = tk("assemble", "--work", work)
+    check("E136b 上一次落盘的不是全局校验：印提醒",
+          code == 0 and "不是全局校验" in out and "没找到全局校验结果" not in out, f"exit={code} {out[:300]}")
+    res.write_text(json.dumps({"mode": "global", "issues": [], "warnings": []}), encoding="utf-8")
+    code, out = tk("assemble", "--work", work)
+    check("E136c 全局校验结果在且比节文件新：不印提醒", code == 0 and "全局校验" not in out, f"exit={code} {out[:300]}")
+    t = time.time()
+    os.utime(work / "body" / "数据加密处理.docx", (t + 10, t + 10))   # 校验之后又改过节文件
+    code, out = tk("assemble", "--work", work)
+    check("E136d 全局校验结果比节文件旧：印提醒、退出码仍是 0",
+          code == 0 and "全局校验结果比节文件旧" in out, f"exit={code} {out[:300]}")
+    # 提醒里的命令路径按安装形态现算、指得到真实脚本；发货源码里不许出现带斜杠的环节目录名
+    # （打包器的「环节目录残留」闸扫 .py——2026-12-04 这句提醒写死 tender-writing/ 把整次构建拦下）
+    m = re.search(r"python3 (\S+check_writing\.py) --work work", out_a)
+    leftovers = {p.name: re.findall(r"\btender-(?:writing|analysis|review|docx|sanitize|writing-suite)/",
+                                    p.read_text(encoding="utf-8"))
+                 for p in (ROOT / "tender-docx" / "scripts" / "docx_toolkit.py",
+                           ROOT / "tender-writing" / "scripts" / "check_writing.py",
+                           ROOT / "tender-writing" / "scripts" / "build_dispatch.py")}
+    check("E136e 提醒里的命令路径指得到真实脚本；本批动过的三个发货脚本不带环节目录前缀",
+          bool(m) and Path(m.group(1)).is_file() and not any(leftovers.values()),
+          f"cmd={m.group(1) if m else None} exists={Path(m.group(1)).is_file() if m else None} leftover={leftovers}")
+
+
+def _italic_on(xml: str) -> bool:
+    """样式 XML 里有没有开着的斜体（显式关掉的 <w:i w:val="0"/> 不算）。"""
+    for m in re.finditer(r"<w:(?:i|iCs)\b([^>]*?)/?>", xml):
+        v = re.search(r'w:val="([^"]*)"', m.group(1))
+        if not v or v.group(1) not in ("0", "false", "off"):
+            return True
+    return False
+
+
+def _upright(st) -> bool:
+    """生效斜体：样式链上没写斜体（None）或显式关掉（False）。"""
+    while st is not None:
+        if st.font.italic is True:
+            return False
+        st = st.base_style
+    return True
+
+
+def e137():
+    """内置标题族不带斜体：四级标题继承了 python-docx 默认模板的斜体（与 2.1.6 的日文字体泄漏同一来源，
+    改前只出现在很深的小标题上没人看见）；三层目录成常态后要点节下的小标题普遍落四级——
+    2026-12-04 常州真实工作区重合册，116 个四级标题全是斜体。三条路都要直立：基准模板、
+    用户模板缺样式时的补建、合册成品（样式与 run 两层）。"""
+    with zipfile.ZipFile(ROOT / "tender-docx" / "templates" / "base-template.docx") as z:
+        styles = z.read("word/styles.xml").decode("utf-8")
+    italics = [m.group(0)[:60] for m in re.finditer(r'<w:style [^>]*w:styleId="Heading[1-4]".*?</w:style>', styles, re.S)
+               if _italic_on(m.group(0))]
+    check("E137a 基准模板的标题一至四级都不带斜体（改前四级带 <w:i/>）", not italics, str(italics))
+    work, _ = make_work("斜体标题", _E135_OUTLINE, [])
+    for leaf in ("数据加密处理", "身份鉴别与访问控制", "服务响应时效", "售后承诺"):
+        code, out = tk("create", work / "body" / f"{leaf}.docx", "--title", leaf, "--body",
+                       body(f"斜体-{leaf}", [{"text": _LSENT2}, {"text": "密钥管理", "style": "h2"}, {"text": _LSENT2}]))
+        assert code == 0, out
+    code, out = tk("assemble", "--work", work)
+    d = Document(str(books(work)[0]))
+    small = [p for p in d.paragraphs if p.style.name == "Heading 4"]
+    check("E137b 合册成品里要点节下的小标题（四级）不斜：样式链直立、run 没挂斜体",
+          code == 0 and small and all(_upright(p.style) for p in small)
+          and all(r.font.italic is not True for p in small for r in p.runs),
+          f"exit={code} n={len(small)} H4.xml={d.styles['Heading 4'].element.xml[-300:]}")
+    tpl = WORK / "无标题样式模板-斜体.docx"
+    t = _doc()
+    _drop_heading_styles(t)
+    t.save(str(tpl))
+    work2, _ = make_work("斜体标题-补建", _E135_OUTLINE, [])
+    code, out = tk("assemble", "--work", work2, "--template", tpl)
+    d2 = Document(str(books(work2)[0]))
+    check("E137c 用户模板缺标题样式时补建的四级样式同样直立", code == 0 and _upright(d2.styles["Heading 4"]),
+          f"exit={code} H4={d2.styles['Heading 4'].element.xml[-300:]}")
+
+
+# ---------------------------------------------------------------- 第 33 批 图内文字装得下才出图（常州真机 2026-12-04）
+# qwen 宿主真机：18 张图 15 张以上错乱——泳道节点框约 1.4 厘米装 2.9 厘米的字（四溢互压）、
+# 分层图长条目直接压层名、流程降级版把节点名截成 8 字＋「…」、回边标签压在节点上、风险矩阵
+# 空格印坐标占位、x 轴文字压格。共同根因：渲染器的几何按合成夹具（4–6 字标签）定死，没量过
+# 真实标签；装不下时静默截断或静默重叠。这一批起：文字真量宽、装不下折行、任何地方不截断；
+# 连线穿框/标签压字/文字互压任何一条成立就不出图（退出码 2）。
+# 独立探针 _probe_figure 不信引擎自己的对账——直接量渲染出来的文字框（像素范围换回数据坐标）。
+
+_E138_LANES = ["采样/申请机构（云澜市第二中医医院）", "区域卫生信息交互平台",
+              "检验机构（云澜市中医医院）", "本地软签名/CA服务"]
+_E138_SWIM = {
+    "lanes": _E138_LANES,
+    "nodes": [{"id": "n1", "label": "检验申请与标本条码采集", "lane": _E138_LANES[0]},
+              {"id": "n2", "label": "报文组装", "lane": _E138_LANES[0]},
+              {"id": "n3", "label": "本地软签名与加密（私钥不出院）", "lane": _E138_LANES[3]},
+              {"id": "n4", "label": "消息队列投递（按Topic）", "lane": _E138_LANES[0]},
+              {"id": "n5", "label": "消息接收与格式校验", "lane": _E138_LANES[1]},
+              {"id": "n6", "label": "幂等校验与消息持久化", "lane": _E138_LANES[1]},
+              {"id": "n7", "label": "按订阅关系分发", "lane": _E138_LANES[1]},
+              {"id": "n8", "label": "消费确认（处理成功后回执）", "lane": _E138_LANES[2]}],
+    "edges": [{"from": f"n{i}", "to": f"n{i + 1}"} for i in range(1, 8)]}
+_E138_FLOW = {  # 带一条回边（f→c）与一条跨层跳线（c→g）
+    "nodes": [{"id": "a", "label": "申请单提交"}, {"id": "b", "label": "社区端签名加密"},
+              {"id": "c", "label": "信息交互平台"}, {"id": "d", "label": "中心端检测"},
+              {"id": "e", "label": "报告图像生成"}, {"id": "f", "label": "中心端回传"},
+              {"id": "g", "label": "社区端接收使用"}],
+    "edges": [{"from": "a", "to": "b", "label": "推送"}, {"from": "b", "to": "c", "label": "密文入队"},
+              {"from": "c", "to": "d", "label": "通道分发"}, {"from": "d", "to": "e", "label": "检测审核"},
+              {"from": "e", "to": "f", "label": "结果生成"}, {"from": "f", "to": "c", "label": "密文回传"},
+              {"from": "c", "to": "g", "label": "实时分发"}]}
+_E138_FLOW2 = {  # 两个判断框、三条带标签的分支、一条跨三层的跳线（w→deny）
+    "nodes": [{"id": "r", "label": "访问请求"}, {"id": "w", "label": "白名单校验", "type": "decision"},
+              {"id": "c", "label": "证书身份认证"}, {"id": "p", "label": "权限逐项判定", "type": "decision"},
+              {"id": "ok", "label": "放行执行"}, {"id": "deny", "label": "拒绝并告警"},
+              {"id": "log", "label": "记录留痕"}],
+    "edges": [{"from": "r", "to": "w"}, {"from": "w", "to": "c", "label": "白名单内"},
+              {"from": "w", "to": "deny", "label": "白名单外"}, {"from": "c", "to": "p", "label": "认证通过"},
+              {"from": "p", "to": "ok", "label": "授权匹配"}, {"from": "p", "to": "deny", "label": "超出范围"},
+              {"from": "ok", "to": "log"}, {"from": "deny", "to": "log"}]}
+_E138_LAYERED = {"layers": [
+    {"name": "应用层", "items": ["数据对接模块", "零信任安全模块", "消息管理模块", "系统监控模块"]},
+    {"name": "中间件层", "items": ["信息调度系统（消息分发、异步传输）",
+                                "Redis缓存（报文唯一标识、幂等校验标识、医院基础信息）"]},
+    {"name": "数据层", "items": ["数据库（医院信息、CA证书信息、操作日志、报文备份数据）"]},
+    {"name": "基础设施层", "items": ["服务器集群（虚拟化部署应用服务、中间件、数据库）"]}]}
+_E138_MATRIX = {"rows": 5, "cols": 5, "cells": [{"r": 0, "c": 1, "items": ["密钥证书管理不当"]},
+                                                 {"r": 1, "c": 3, "items": ["身份冒用、越权访问", "数据泄露"]},
+                                                 {"r": 2, "c": 2, "items": ["链路接入"]}]}
+
+
+def _probe_figure(kind: str, spec: dict, name: str, expect: list) -> list:
+    """独立探针：在测试进程里直接调渲染函数、把画布留到量完，量**实际渲染出来**的文字框
+    （像素范围换回数据坐标）、带边框的框与连线——不依赖引擎给图形打任何标签；用自己的判据查：
+    文字没被截、文字两两不压、文字不出自己的框也不压别的框、连线不穿框、标签不被别的连线压住。
+    返回发现列表（空＝干净）。"""
+    import matplotlib.pyplot as plt
+    from matplotlib.text import Annotation
+    dt = _load("tender-docx/scripts/docx_toolkit.py")
+    dt._matplotlib_with_cjk()
+    fn = {"swimlane": dt._render_swimlane, "flow": dt._render_flow_mpl,
+          "layered": dt._render_layered, "matrix": dt._render_matrix}[kind]
+    class Refused(Exception):
+        pass
+
+    def refuse(msg, code=1):   # 引擎拒绝出图走的是 die()＝sys.exit——不拦会连电池进程一起带走
+        raise Refused(str(msg))
+
+    with mock.patch.object(dt, "die", refuse):
+        try:
+            with mock.patch("matplotlib.pyplot.close", lambda *a, **k: None):
+                fn(spec, WORK / f"{name}.png")
+                fig = plt.gcf()
+                fig.canvas.draw()
+                ax = fig.axes[0]
+                renderer = fig.canvas.get_renderer()
+                inv = ax.transData.inverted()
+                texts = []
+                for t in ax.texts:
+                    if isinstance(t, Annotation):
+                        continue
+                    x0, y0, x1, y1 = t.get_window_extent(renderer).extents
+                    (xa, ya), (xb, yb) = inv.transform([(x0, y0), (x1, y1)])
+                    texts.append((t.get_gid() or "", (min(xa, xb), min(ya, yb), max(xa, xb), max(ya, yb)),
+                                  t.get_text()))
+                boxes = []   # 带边框的框＝节点框、道名格、矩阵格子、条目框；纯底色的色带不算
+                drawn = []   # (画出来的形状, 声明的框)——圆角半径给错单位时形状会撑到框外好几厘米
+                for p in ax.patches:
+                    if p.get_edgecolor()[3] == 0:
+                        continue
+                    x, y = p.get_x(), p.get_y()
+                    boxes.append((x, y, x + p.get_width(), y + p.get_height()))
+                    bb = p.get_path().get_extents(p.get_transform())   # 真画出来的形状（显示坐标）
+                    (xa, ya), (xb, yb) = inv.transform([(bb.x0, bb.y0), (bb.x1, bb.y1)])
+                    drawn.append(((min(xa, xb), min(ya, yb), max(xa, xb), max(ya, yb)),
+                                  (x, y, x + p.get_width(), y + p.get_height())))
+                segs = []
+                for ln in ax.lines:
+                    pts = ln.get_xydata()
+                    segs += [(ln.get_gid() or "", tuple(pts[i]), tuple(pts[i + 1])) for i in range(len(pts) - 1)]
+                for t in ax.texts:  # 箭头是空文本的 Annotation：get_position()→xy 就是末段（draw 前后都是数据坐标）
+                    if isinstance(t, Annotation) and not t.get_text():
+                        segs.append((t.get_gid() or "", tuple(t.get_position()), tuple(t.xy)))
+                canvas = (min(ax.get_xlim()), min(ax.get_ylim()), max(ax.get_xlim()), max(ax.get_ylim()))
+        except Refused as e:
+            return [f"引擎拒绝出图：{e}"]
+    plt.close("all")
+    TOL = 0.06   # 厘米
+
+    def hit(a, b):
+        return min(a[2], b[2]) - max(a[0], b[0]) > TOL and min(a[3], b[3]) - max(a[1], b[1]) > TOL
+
+    def inside(x, y, r):
+        return r[0] + TOL < x < r[2] - TOL and r[1] + TOL < y < r[3] - TOL
+
+    def within(a, b):
+        return a[0] >= b[0] - TOL and a[1] >= b[1] - TOL and a[2] <= b[2] + TOL and a[3] <= b[3] + TOL
+
+    def expand(r, d):
+        return (r[0] - d, r[1] - d, r[2] + d, r[3] + d)
+
+    def seg_hits(p, q, r):  # 沿线段每 0.02 厘米取一点，落进收缩后的框里就算穿
+        n = max(2, int(math.hypot(q[0] - p[0], q[1] - p[1]) / 0.02))
+        return any(inside(p[0] + (q[0] - p[0]) * i / n, p[1] + (q[1] - p[1]) * i / n, r) for i in range(n + 1))
+
+    def seg_dist(p, q, x, y):  # 点到线段的距离
+        dx, dy = q[0] - p[0], q[1] - p[1]
+        t = 0.0 if dx == dy == 0 else max(0.0, min(1.0, ((x - p[0]) * dx + (y - p[1]) * dy) / (dx * dx + dy * dy)))
+        return math.hypot(x - (p[0] + dx * t), y - (p[1] + dy * t))
+
+    bad = []
+    joined = "".join(s[2].replace("\n", "") for s in texts)
+    bad += [f"文字被截断或缺席：{s}" for s in expect if "".join(s.split()) not in joined]
+    bad += ["框画歪了：画出来的形状撑出了声明的框" for d, o in drawn if not within(d, expand(o, 0.1))]
+    bad += [f"带省略号的截断文字：{s[2][:10]}" for s in texts if "…" in s[2]]
+    if kind == "matrix":
+        bad += [f"空格子印了坐标占位：{s[2]}" for s in texts if re.fullmatch(r"\d+-\d+", s[2].strip())]
+    for i in range(len(texts)):
+        for j in range(i + 1, len(texts)):
+            if hit(texts[i][1], texts[j][1]):
+                bad.append(f"文字互压：「{texts[i][2][:8]}」×「{texts[j][2][:8]}」")
+    for _, r, s in texts:
+        if r[0] < canvas[0] or r[1] < canvas[1] or r[2] > canvas[2] or r[3] > canvas[3]:
+            bad.append(f"文字超出画布：「{s[:8]}」")
+        cx, cy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
+        home = next((b for b in boxes if inside(cx, cy, b)), None)
+        if home is not None and not within(r, home):
+            bad.append(f"文字出框：「{s[:8]}」")
+        bad += [f"文字压到别的框：「{s[:8]}」" for b in boxes if b is not home and hit(r, b)]
+    # spec 里有几条边，图上就得有几条线（按 edge:<键> 标记数；没打标记的旧产物数箭头）——
+    # 只记账不落笔的回归（2026-12-05 自己踩的）上面几条查都查不出来
+    want_edges = len(spec.get("edges") or [])
+    got = {g for g, _, _ in segs if g.startswith("edge:")}
+    if not got:
+        got = {id(t) for t in ax.texts if isinstance(t, Annotation) and not t.get_text()}
+    bad += [f"连线没画出来：spec 有 {want_edges} 条边，图上只有 {len(got)} 条"] if len(got) < want_edges else []
+    for egid, p, q in segs:
+        bad += ["连线穿过节点" for b in boxes if seg_hits(p, q, b)]
+        # 标签四周（连白底留白）不许有别的线：连线的 edge:<键> 与标签的 elabel:<键> 配对的才是它自己那条；
+        # 没打标记的（改前的产物）退回宽判据——过了标签中心的线当作它自己的
+        bad += [f"连线压住标签「{s[:6]}」" for gid, r, s in texts
+                if egid != "edge:" + gid[7:] and seg_hits(p, q, expand(r, 0.16))
+                and (not gid.startswith("elabel:")
+                     or seg_dist(p, q, (r[0] + r[2]) / 2, (r[1] + r[3]) / 2) > 0.12)]
+    return bad
+
+
+def _no_mermaid() -> Path:
+    """PYTHONPATH 顶替用的假 mermaidx（同 E117b 的顶替纪律：顶 import，不顶别的）。"""
+    d = WORK / "e138-no-mermaid"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "mermaidx.py").write_text("raise ImportError('e138 mock: mermaidx not installed')\n",
+                                   encoding="utf-8")
+    return d
+
+
+def e138():
+    """图内文字装得下才出图：真实长度的泳道名/节点名/条目不截断、不互压、不出框；独立探针量实际
+    渲染结果。改前：泳道名截 6 字、节点名截 9 字、8 列泳道节点框 1.4 厘米、字是框的两倍宽。"""
+    bad = _probe_figure("swimlane", _E138_SWIM, "e138-swim",
+                        _E138_LANES + [n["label"] for n in _E138_SWIM["nodes"]])
+    check("E138a 泳道：道名与节点名逐字完整，实际渲染的文字不互压、不出框、连线不穿节点",
+          not bad, "；".join(bad[:4]))
+    p = WORK / "e138-swim-cli.png"
+    code, out = tk("diagram", p, "--kind", "swimlane", "--spec", _spec_json("e138-swim", _E138_SWIM))
+    sc = _sidecar(p) if p.is_file() else {}
+    check("E138b 泳道命令行出图成功，旁车带纸上字号、高度不超一页",
+          code == 0 and sc.get("kind") == "swimlane" and sc.get("font_pt", 0) >= 6
+          and (sc.get("height_cm") or 99) <= 22, f"exit={code} {sc} {out[:300]}")
+    labels = [n["label"] for n in _E138_FLOW["nodes"]] + [e["label"] for e in _E138_FLOW["edges"] if e.get("label")]
+    bad = _probe_figure("flow", _E138_FLOW, "e138-flow", labels)
+    check("E138c 流程降级版（回边＋跨层跳线）：节点名与连线标签逐字完整，文字不互压、连线不穿节点",
+          not bad, "；".join(bad[:4]))
+    labels2 = [n["label"] for n in _E138_FLOW2["nodes"]] + [e["label"] for e in _E138_FLOW2["edges"] if e.get("label")]
+    bad = _probe_figure("flow", _E138_FLOW2, "e138-flow2", labels2)
+    check("E138d 流程降级版（两个判断框、三条带标签分支、跨三层跳线）同样干净",
+          not bad, "；".join(bad[:4]))
+    items = [x for layer in _E138_LAYERED["layers"] for x in [layer["name"]] + layer["items"]]
+    bad = _probe_figure("layered", _E138_LAYERED, "e138-layered", items)
+    check("E138e 分层图：36 字的长条目逐字完整、折在条目框里，不压层名",
+          not bad, "；".join(bad[:4]))
+    cells = [x for c in _E138_MATRIX["cells"] for x in c["items"]]
+    bad = _probe_figure("matrix", _E138_MATRIX, "e138-matrix", cells)
+    check("E138f 风险矩阵：一格多条目一行一条、不压邻格，轴标签不压格子，空格子不印坐标占位",
+          not bad, "；".join(bad[:4]))
+    p = WORK / "e138-matrix-cli.png"
+    code, out = tk("diagram", p, "--kind", "matrix", "--spec", _spec_json("e138-m", _E138_MATRIX))
+    check("E138g 风险矩阵命令行出图成功",
+          code == 0 and p.is_file() and _sidecar(p).get("kind") == "matrix", f"exit={code} {out[:300]}")
+    lanes5 = ["甲道", "乙道", "丙道", "丁道", "戊道"]
+    huge = {"lanes": lanes5,
+            "nodes": [{"id": f"n{i}", "label": f"第{i + 1}步：完成跨机构检验申请数据的签名加密与回执确认处理流程",
+                       "lane": lanes5[i % 5]} for i in range(9)],
+            "edges": [{"from": f"n{i}", "to": f"n{i + 1}"} for i in range(8)]}
+    p = WORK / "e138-swim-huge.png"
+    code, out = tk("diagram", p, "--kind", "swimlane", "--spec", _spec_json("e138-huge", huge))
+    check("E138h 泳道缩到版心后纸上字号不足 6 磅：不出图、退出码 2、请精简或拆图，PNG 不落盘",
+          code == 2 and not p.exists() and "拆成两张分图" in out, f"exit={code} {out[:300]}")
+    long_chain = {"nodes": [{"id": f"s{i}", "label": f"第{i + 1}步：完成跨机构检验申请数据的签名加密与回执确认"}
+                             for i in range(20)],
+                  "edges": [{"from": f"s{i}", "to": f"s{i + 1}"} for i in range(19)]}
+    p = WORK / "e138-flow-long.png"
+    code, out = tk("diagram", p, "--kind", "flow", "--spec", _spec_json("e138-long", long_chain),
+                   env={"PYTHONPATH": str(_no_mermaid())})
+    check("E138i 流程降级版纸面高度超一页：不出图、退出码 2、请拆成两张分图",
+          code == 2 and not p.exists() and "拆成两张分图" in out, f"exit={code} {out[:300]}")
+    p = WORK / "e138-flow-cli.png"
+    code, out = tk("diagram", p, "--kind", "flow", "--spec", _spec_json("e138-flow", _E138_FLOW),
+                   env={"PYTHONPATH": str(_no_mermaid())})
+    sc = _sidecar(p) if p.is_file() else {}
+    check("E138j mermaidx 缺了：回显带 [降级] 行（点名原因与在当前解释器里装的命令）、旁车记 degraded",
+          code == 0 and "[降级]" in out and "mermaidx" in out and "pip install mermaidx==" in out
+          and sc.get("degraded"), f"exit={code} {sc} {out[:400]}")
+    check("E138k [降级] 行紧挨 [已出图] 行（模型只看回显末尾也看得见）",
+          "[降级]" in out and "[已出图]" in out and out.index("[降级]") < out.rindex("[已出图]")
+          and out.rindex("[降级]") > len(out) - 700, out[-500:])
+    dt = _load("tender-docx/scripts/docx_toolkit.py")
+    check("E138l 几何对账的判据认得出重叠与穿框，贴边的不算",
+          dt._rect_hit((0, 0, 2, 2), (1.9, 1.9, 3, 3)) and not dt._rect_hit((0, 0, 2, 2), (2.01, 0, 3, 3))
+          and dt._seg_rect_hit((0, 1), (4, 1), (1, 0, 3, 2)) and not dt._seg_rect_hit((0, 3), (4, 3), (1, 0, 3, 2))
+          and not dt._seg_rect_hit((1, 2), (3, 2), (1, 0, 3, 2)), "")
+    lines = dt._fit_lines("本地软签名与加密（私钥不出院）", 9, 1.2, 4)
+    wide = dt._fit_lines("检验申请与标本条码采集", 9, 15.0, 4)
+    check("E138m 折行：放得下不折、放不下折到放得下为止，拼回来逐字等于原文（不截断）",
+          wide == ["检验申请与标本条码采集"] and "".join(lines) == "本地软签名与加密（私钥不出院）"
+          and 2 <= len(lines) <= 4 and all(dt._pt2cm(dt._measure_text(x, 9)[0]) <= 1.2 + 0.35 for x in lines),
+          f"{lines} {wide}")
+
+    def contrast(a, b):   # WCAG 相对亮度对比度（测试自己算一遍，不走引擎的 _ink_for）
+        def lum(hexs):
+            out = []
+            for i in (1, 3, 5):
+                v = int(hexs[i:i + 2], 16) / 255.0
+                out.append(v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4)
+            r, g, bl = out
+            return 0.2126 * r + 0.7152 * g + 0.0722 * bl
+        la, lb = lum(a), lum(b)
+        return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+    ratios = [contrast(dt._ink_for(sh), sh) for sh in dt._MATRIX_SHADES]
+    check("E138n 风险矩阵每一档灰阶的文字对比度都不低于 4.5，最轻一档白、最重一档深（按严重度铺满、不封顶）",
+          len(dt._MATRIX_SHADES) == 9 and min(ratios) >= 4.5
+          and dt._MATRIX_SHADES[0] == "#ffffff" and dt._MATRIX_SHADES[-1] < "#555555",
+          f"{[round(x, 2) for x in ratios]}")
+    swim2 = {"lanes": ["采购人", "项目经理", "实施团队"],
+             "nodes": [{"id": "n1", "label": "提出变更申请", "lane": "采购人"},
+                       {"id": "n2", "label": "是否接受", "lane": "项目经理", "type": "decision"},
+                       {"id": "n3", "label": "实施变更", "lane": "实施团队"},
+                       {"id": "n4", "label": "确认验收", "lane": "采购人"}],
+             "edges": [{"from": "n1", "to": "n2"}, {"from": "n2", "to": "n3", "label": "接受"},
+                       {"from": "n2", "to": "n1", "label": "退回"}, {"from": "n3", "to": "n4"}]}
+    bad = _probe_figure("swimlane", swim2, "e138-twin-swim", ["提出变更申请", "是否接受", "退回", "接受"])
+    check("E138p 泳道里双向相连的两个节点（去程＋退回）：两条线分开画、各带箭头，标签各骑自己的线",
+          not bad, "；".join(bad[:4]))
+    flow2 = {"nodes": [{"id": "a", "label": "甲方联调测试"}, {"id": "b", "label": "乙方问题整改"}],
+             "edges": [{"from": "a", "to": "b", "label": "发现问题"}, {"from": "b", "to": "a", "label": "整改完成"}]}
+    bad = _probe_figure("flow", flow2, "e138-twin-flow", ["甲方联调测试", "乙方问题整改", "发现问题", "整改完成"])
+    check("E138q 流程降级版里两个节点互指（同一行）：平行双线、两个标签都在，不互压",
+          not bad, "；".join(bad[:4]))
+    check("E138o 自环连线画出来、标签不压节点（节点指回自己的边）",
+          not _probe_figure("flow", {"nodes": [{"id": "x", "label": "转写人工复核不通过则退回重做", "type": "decision"},
+                                               {"id": "y", "label": "归档"}],
+                                     "edges": [{"from": "x", "to": "x", "label": "不通过"}, {"from": "x", "to": "y", "label": "通过"}]},
+                               "e138-loop", ["转写人工复核不通过则退回重做", "归档", "不通过", "通过"]), "")
+
+
+def _png_gray(png: Path):
+    """真渲染 PNG 的像素量具：灰度像素表、宽高、墨迹外框（非白像素的四至；整张白图返回 None）。"""
+    from PIL import Image
+    with Image.open(png) as im:
+        g = im.convert("L")
+    px = g.load()
+    w, h = g.size
+    xs = [x for x in range(w) if any(px[x, y] < 250 for y in range(h))]
+    ys = [y for y in range(h) if any(px[x, y] < 250 for x in range(w))]
+    return px, w, h, ((min(xs), min(ys), max(xs), max(ys)) if xs and ys else None)
+
+
+def e139():
+    """mermaid 路线（真渲染，缺 mermaidx 记失败不跳过）：①小图不被放大到超过字的自然大小
+    ②节点边框四边一样深 ③中文按真字宽排版——连线标签、长节点名不被压扁 ④量字器挂不上时
+    退回内置排版并带原因。三处都是量出来的（2026-12-05）：三步小流程纸面 39–45 磅；缺省
+    neo 外观的节点描边是左深右浅的渐变（左边框灰度 51、右边框 229）；mermaidx 拿没有汉字的
+    DejaVu Sans 量字，每个汉字按 0.6 个字宽算（「推送」量成 21.6 像素、真宽 36）。"""
+    tiny = {"nodes": [{"id": "a", "label": "受理申请"}, {"id": "b", "label": "审核材料"},
+                      {"id": "c", "label": "出具报告"}],
+            "edges": [{"from": "a", "to": "b"}, {"from": "b", "to": "c"}]}
+    p = WORK / "e139a.png"
+    code, out = tk("diagram", p, "--kind", "flow", "--spec", _spec_json("e139a", tiny))
+    sc = _sidecar(p)
+    area = (sc.get("width_cm") or 0) * (sc.get("height_cm") or 0)
+    check("E139a 三步小流程不被放大：纸上字号不超字的自然大小（13.5 磅），图也不撑满一页",
+          code == 0 and sc.get("engine") == "mermaid" and sc.get("font_pt", 99) <= 13.5 + 0.05
+          and sc.get("height_cm", 99) <= 22 and area < 80, f"exit={code} {sc} {out[:160]}")
+    p = WORK / "e139b.png"
+    code, out = tk("diagram", p, "--kind", "flow", "--spec",
+                   _spec_json("e139b", {"nodes": [{"id": "a", "label": "开始"}], "edges": []}))
+    sc = _sidecar(p)
+    check("E139b 单节点同理", code == 0 and sc.get("engine") == "mermaid" and sc.get("font_pt", 99) <= 13.5 + 0.05,
+          f"exit={code} {sc} {out[:160]}")
+    px, w, h, box = _png_gray(p)
+    inks: dict = {}
+    if box:
+        # 每条边取中段四像素深的带，按带长摊平（框不是正方形，竖边与横边的带长不同，不摊平没法比）
+        x0, y0, x1, y1 = box
+        qx, qy = (x1 - x0) // 4, (y1 - y0) // 4
+        nx = max(1, (x1 - qx) - (x0 + qx) + 1)
+        ny = max(1, (y1 - qy) - (y0 + qy) + 1)
+
+        def ink(xa, xb, ya, yb):
+            return sum(255 - px[x, y] for x in range(xa, xb + 1) for y in range(ya, yb + 1))
+        inks = {"左": ink(x0, x0 + 3, y0 + qy, y1 - qy) / ny, "右": ink(x1 - 3, x1, y0 + qy, y1 - qy) / ny,
+                "上": ink(x0 + qx, x1 - qx, y0, y0 + 3) / nx, "下": ink(x0 + qx, x1 - qx, y1 - 3, y1) / nx}
+    check("E139c 节点边框四边一样深（四条边单位长度的墨量，最暗的一条不到最亮一半即算缺边）",
+          bool(inks) and min(inks.values()) >= 0.5 * max(inks.values()),
+          f"exit={code} 四边墨量={ {k: int(v) for k, v in inks.items()} } {out[:160]}")
+    # 形态照真实标书里最常见的流程：左列一条主线、末端一条退回主控节点的线、右侧挂一条分支
+    real = {"nodes": [{"id": "a", "label": "申请单登记"}, {"id": "b", "label": "窗口受理并核验"},
+                      {"id": "c", "label": "统一受理平台"}, {"id": "d", "label": "检验科检测"},
+                      {"id": "e", "label": "报告审核签发"}, {"id": "f", "label": "结果统一回传"},
+                      {"id": "g", "label": "影像科接收使用"}],
+            "edges": [{"from": "a", "to": "b", "label": "推送"}, {"from": "b", "to": "c", "label": "任务入队"},
+                      {"from": "c", "to": "d", "label": "按组分发"}, {"from": "d", "to": "e", "label": "报告复核"},
+                      {"from": "e", "to": "f", "label": "结果生成"}, {"from": "f", "to": "c", "label": "结果回传"},
+                      {"from": "c", "to": "g", "label": "实时分发"}]}
+    p = WORK / "e139d.png"
+    code, out = tk("diagram", p, "--kind", "flow", "--spec", _spec_json("e139d", real))
+    sc = _sidecar(p) if p.is_file() else {}
+    check("E139d 七步带分支的真实形态没被「不放大」误伤：纸上字号仍在 11 磅以上、图占够版面",
+          code == 0 and sc.get("engine") == "mermaid" and 11.0 <= sc.get("font_pt", 0) <= 13.5 + 0.05
+          and (sc.get("height_cm") or 0) > 15, f"exit={code} {sc} {out[:160]}")
+    px, w, h, box = _png_gray(p)
+    margin = (box[0], box[1], w - 1 - box[2], h - 1 - box[3]) if box else None
+    check("E139e 画布四边都留了白：墨迹不贴画布边（贴边会被裁掉半个描边）",
+          margin is not None and min(margin) >= 2, f"左/上/右/下留白像素={margin}")
+    lab = {"nodes": [{"id": "a", "label": "受理申请"}, {"id": "b", "label": "审核材料"},
+                     {"id": "c", "label": "出具报告"}],
+           "edges": [{"from": "a", "to": "b", "label": "推送"}, {"from": "b", "to": "c"}]}
+    p = WORK / "e139f.png"
+    code, out = tk("diagram", p, "--kind", "flow", "--spec", _spec_json("e139f", lab))
+    px, w, h, box = _png_gray(p)
+    ratio = None
+    if box and code == 0:
+        # 节点框的上下边＝长横线（深色连续段超过图宽四成的行）；连线标签在首框与次框之间
+        rows = []
+        for y in range(h):
+            run = best = 0
+            for x in range(w):
+                run = run + 1 if px[x, y] < 120 else 0
+                best = max(best, run)
+            if best > w * 0.4:
+                rows.append(y)
+        groups: list = []
+        for y in rows:
+            if groups and y - groups[-1][-1] <= 2:
+                groups[-1].append(y)
+            else:
+                groups.append([y])
+        # 长横线行组依次是「框1 上、框1 下、框2 上、框2 下…」；连线标签在框1 下沿与框2 上沿之间。
+        # 标签行＝离连线 12 像素以外还有墨的行（箭头最宽处离连线不到 12 像素，不算），
+        # 再在这些行里量标签的宽高。（探针第一版把框1 的上沿当成下沿、量到节点里的字，假绿过）
+        if len(groups) >= 3:
+            b1, t2 = groups[1][-1], groups[2][0]
+            lx = next((x for x in range(w // 4, 3 * w // 4) if px[x, b1 + 3] < 120), None)   # 连线所在列
+            if lx is not None:
+                far = [(x, y) for y in range(b1 + 4, t2 - 3) for x in range(w)
+                       if abs(x - lx) > 12 and px[x, y] < 140]
+                if far:
+                    ys = [q[1] for q in far]
+                    y0, y1 = min(ys), max(ys)
+                    xs = [x for y in range(y0, y1 + 1) for x in range(w)
+                          if abs(x - lx) > 4 and px[x, y] < 140]
+                    if xs:
+                        ratio = (max(xs) - min(xs) + 1) / (y1 - y0 + 1)
+    check("E139f 连线上的字没被横向压扁（「推送」两个方块字的墨迹宽高比接近 2；被压时只剩 1.2 左右）",
+          ratio is not None and ratio >= 1.7, f"exit={code} 宽高比={ratio} {out[:160]}")
+    p = WORK / "e139k.png"
+    two = {"nodes": [{"id": "a", "label": "受理申请"}, {"id": "b", "label": "审核材料"}],
+           "edges": [{"from": "a", "to": "b"}]}
+    code, out = tk("diagram", p, "--kind", "flow", "--spec", _spec_json("e139k", two))
+    sc = _sidecar(p)
+    check("E139k 两步小流程横竖字一样大（都到了自然大小）：取矮的横排",
+          code == 0 and sc.get("engine") == "mermaid" and sc.get("direction") == "LR"
+          and (sc.get("height_cm") or 99) < 3.5, f"exit={code} {sc} {out[:120]}")
+    dt = _load("tender-docx/scripts/docx_toolkit.py")
+    env, why = None, "引擎没有 mermaid 量字／排版对账的函数"
+    if all(hasattr(dt, n) for n in ("_mmd_setup", "_mmd_svg", "_mmd_label_overflow")):
+        try:
+            env, why = dt._mmd_setup(), ""
+        except Exception as exc:  # noqa: BLE001——准备走不通（量字器挂不上）时把原因带进失败详情
+            why = f"{type(exc).__name__}: {exc}"
+    if env is None:
+        check("E139g 排版按真字宽量中文：连线标签的文字框不小于真字宽", False, why)
+        check("E139h 长节点名由套件预先折行、不出框", False, why)
+        check("E139i 排版对账认得出装不进框的标签", False, why)
+    else:
+        env = dt._mmd_setup()
+        font = env["font"]
+        svg = dt._mmd_svg(lab, "TD", env)
+        fo = re.findall(r'<foreignObject width="([\d.]+)" height="([\d.]+)"><div[^>]*><span class="(edgeLabel|nodeLabel)"><p>(.*?)</p>',
+                        svg)
+        boxes = {(cls, re.sub(r"<[^>]+>", "", txt)): float(fw) for fw, fh, cls, txt in fo}
+        need = font.measure_text("推送")
+        got = boxes.get(("edgeLabel", "推送"))
+        check("E139g 排版按真字宽量中文：连线标签的文字框不小于真字宽", got is not None and got >= need - 0.5,
+              f"框宽 {got} / 真字宽 {need}；框={boxes}")
+        long = {"nodes": [{"id": "a", "label": "检验病理申请单接收与登记归档流程"}, {"id": "b", "label": "审核"}],
+                "edges": [{"from": "a", "to": "b", "label": "核验无误后转入下一环节处理"}]}
+        svg = dt._mmd_svg(long, "TD", env)
+        mm = re.search(r'<span class="nodeLabel"><p>(.*?)</p>', svg)
+        check("E139h 长节点名由套件预先折行（16 字折成两行、<br> 连接）且每行都装得进自己的框",
+              mm is not None and "<br" in mm.group(1) and dt._mmd_label_overflow(svg, env) is None,
+              f"{mm.group(1) if mm else svg[:200]}")
+        bad_svg = ('<svg xmlns="http://www.w3.org/2000/svg"><foreignObject width="21.6" height="27">'
+                   '<div xmlns="http://www.w3.org/1999/xhtml"><span class="edgeLabel"><p>推送</p></span></div>'
+                   '</foreignObject></svg>')
+        check("E139i 排版对账认得出装不进框的标签（21.6 像素的框装 36 像素的字→点名；框够宽→通过）",
+              dt._mmd_label_overflow(bad_svg, env) == "推送"
+              and dt._mmd_label_overflow(bad_svg.replace('width="21.6"', 'width="36"'), env) is None,
+              f"窄框→{dt._mmd_label_overflow(bad_svg, env)!r}")
+    with mock.patch.object(dt, "_MERMAIDX_VER", "0.0.0"):
+        r = dt._render_flow(tiny, WORK / "e139j.png")
+    check("E139j 量字器挂不上（mermaidx 版本与锁定版本对不上）→ 退回内置排版、旁车带原因",
+          r.get("engine") == "matplotlib" and "0.0.0" in str(r.get("degraded")), f"{r}")
+
+
 if __name__ == "__main__":
     for name, fn in (("E01", e01), ("E02", e02), ("E03", e03), ("E04", e04), ("E05", e05), ("E06", e06),
                      ("E07", e07), ("E08", e08), ("E09", e09), ("E10", e10), ("E11", e11), ("E12", e12),
@@ -5545,7 +6611,9 @@ if __name__ == "__main__":
                      ("E113", e113), ("E114", e114), ("E115", e115), ("E116", e116),
                      ("E117", e117), ("E118", e118), ("E119", e119), ("E120", e120),
                      ("E121", e121), ("E124", e124), ("E125", e125), ("E126", e126),
-                     ("E127", e127), ("E128", e128), ("E129", e129), ("E130", e130)):
+                     ("E127", e127), ("E128", e128), ("E129", e129), ("E130", e130),
+                     ("E131", e131), ("E132", e132), ("E133", e133), ("E134", e134),
+                     ("E135", e135), ("E136", e136), ("E137", e137), ("E138", e138), ("E139", e139)):
         run(name, fn)
     print(f"\n{len(PASS)} 通过 / {len(FAIL)} 失败")
     for f_ in FAIL:

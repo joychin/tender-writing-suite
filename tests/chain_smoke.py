@@ -23,6 +23,14 @@ C16 脱敏交接（保存即无痕 + 清理副本）   C17 评审台刷新 + 服
 C18 整本被手工改 → 检查点名（指纹对账跨环节成立）
 C19 附件后补收尾（交付后补发证书：壳节贴图→删贴入位行→重新合册→检查不再点名）
 C20 用户要求复印（五种校验结论前印一遍＋批次提示词内联；无这份文件时输出不变）
+C21 评分驱动形态的分析登记表新列（拆分词组／满分档须是原文、落点形态与废标两列枚举、参数键）
+C22 目录落点对账（评分项有落点、要点原词在对应章下、挂错评分项拦、废标条款按核对方式要落点）
+C23 派发批次带评分（分值／要点／满分档／本节要点；正文干净的要求；页面数据与徽章）
+C24 篇幅跟分值走（每分字数不到其他方案项中位数一半的点名）
+C25 评分索引表（缺行、页码为空给提示，带可 revise 的格坐标）
+C26 递交前自检（壳节红灯／有效期／报价上限／负偏离／报价空格三态、人工清单、JSON、指令句；
+    自检明细不带内部编号——按设计原样进收尾汇报）
+C27 阴性对照（登记表是旧形态时：校验回显、JSON、批次提示词都不出现新内容）
 """
 import json
 import os
@@ -46,6 +54,13 @@ BR = [sys.executable, "-B", str(ROOT / "tender-review" / "scripts" / "build_revi
 SV = [sys.executable, "-B", str(ROOT / "tender-review" / "scripts" / "serve_review.py")]
 SP = [sys.executable, "-B", str(ROOT / "tender-sanitize" / "scripts" / "strip_metadata.py")]
 BD = [sys.executable, "-B", str(ROOT / "tender-writing" / "scripts" / "build_dispatch.py")]
+
+# C24 用：把售后服务方案的一个要点节补到与分值相称的篇幅（约 330 字，全是可核对的事实句）
+LONG_TEXT = ("现场支持人员每天巡检标注平台运行状态，发现异常当日报送采购人；每周提交一份现场工作记录，"
+             "列明本周完成的任务包数量、质检发现的问题与处理结果；每月与采购人召开一次例会，对齐下一个月的"
+             "任务排期与数据交付节奏。采购人临时提出的数据抽检、问题数据回溯、标注规则调整等需求，现场人员"
+             "在接到通知后半个工作日内响应，需要平台侧配合的在两个工作日内给出处理方案。现场人员交接时办理"
+             "书面交接清单，包括账号权限、在办事项与遗留问题，交接完成前原人员不得撤离。")
 
 PASS, FAIL = [], []
 WORK = Path(tempfile.mkdtemp(prefix="chain-smoke-"))
@@ -471,6 +486,331 @@ def main() -> int:
     check("C20h 阴性对照：--json 的 user_rules 为空表",
           js0.is_file() and json.loads(js0.read_text(encoding="utf-8")).get("user_rules") == [],
           js0.read_text(encoding="utf-8")[:200] if js0.is_file() else "没落盘")
+
+    # ---- C21 评分驱动形态（chain_fixture.seed_scoring）——分析登记表新列：评分表的要点拆分／
+    #      满分档必须是「评分要点」的原文、落点形态在枚举内；废标清单的核对方式／自检项两个枚举、
+    #      机械核对要的参数在 structure.md；顺带钉住明文排版要求的规格表不再被吞成模板幻影行 ----
+    sc = fx.seed_scoring(WORK / "w-scoring")
+    ws, a_s = sc["work"], sc["work"] / "analysis"
+    ev, dq, st = a_s / "evaluation.md", a_s / "disqualification.md", a_s / "structure.md"
+    good_ev, good_dq, good_st = (p.read_text(encoding="utf-8") for p in (ev, dq, st))
+
+    def sub(text: str, old: str, new: str) -> str:
+        assert old in text, f"夹具里找不到「{old}」——变异写空了，用例会假绿"
+        return text.replace(old, new)
+
+    code, out = cw("--work", ws, "--analysis")
+    check("C21a 新表头的评分登记表与废标清单通过分析校验（拆分词组全是原文、两个枚举都对、参数键齐）",
+          code == 0 and "[校验通过]" in out, f"exit={code} out={out[:400]}")
+    check("C21b 明文排版要求的规格表不被当成模板行（出处列为空的幻影行不再出现）",
+          "出处列为空" not in out, out[-300:])
+    ev.write_text(sub(good_ev, "｜身份鉴别与访问控制｜", "｜身份认证与权限管控｜"), encoding="utf-8")
+    code, out = cw("--work", ws, "--analysis")
+    check("C21c 要点拆分换了说法（不是评分要点原文）被拦下",
+          code == 1 and "要点拆分「身份认证与权限管控」不是评分要点的原文" in out,
+          f"exit={code} out={out[:300]}")
+    ev.write_text(sub(good_ev, "| 方案完整、措施具体、可操作性强的得 25-30 分 |",
+                      "| 方案完善、措施到位 |"), encoding="utf-8")
+    code, out = cw("--work", ws, "--analysis")
+    check("C21d 满分档描述不是评分要点原文被拦下",
+          code == 1 and "满分档「方案完善、措施到位」不是评分要点的原文" in out,
+          f"exit={code} out={out[:300]}")
+    ev.write_text(sub(good_ev, "| 数据安全保障方案 | 30 | 方案章 |", "| 数据安全保障方案 | 30 | 独立章节 |"),
+                  encoding="utf-8")
+    code, out = cw("--work", ws, "--analysis")
+    check("C21e 落点形态不在枚举内被拦下",
+          code == 1 and "落点形态「独立章节」不在枚举内（方案章／响应表／证据件／报价表／不设落点）" in out,
+          f"exit={code} out={out[:300]}")
+    ev.write_text(sub(good_ev, "| 服务响应时效｜现场支持安排 |", "|  |"), encoding="utf-8")
+    code, out = cw("--work", ws, "--analysis")
+    check("C21f 方案章的评分要点枚举了要点、要点拆分却是空的——提示不拦（有的枚举是分档不是要点）",
+          code == 0 and "「售后服务方案」的评分要点里有枚举出来的要点，「要点拆分」却是空的" in out,
+          f"exit={code} out={out[:300]}")
+    ev.write_text(good_ev, encoding="utf-8")
+    dq.write_text(sub(good_dq, "| 响应有效期 | 自动 |", "| 响应有效期 | 文件内人工 |"), encoding="utf-8")
+    code, out = cw("--work", ws, "--analysis")
+    check("C21g 自检项不是「—」而核对方式不是「自动」被拦下（脚本按自检项在节文件上核）",
+          code == 1 and "DQ-01" in out and "自检项不是「—」时核对方式必须是「自动」" in out,
+          f"exit={code} out={out[:300]}")
+    dq.write_text(sub(good_dq, "| 无关 |", "| 看情况 |"), encoding="utf-8")
+    code, out = cw("--work", ws, "--analysis")
+    check("C21h 核对方式不在枚举内被拦下",
+          code == 1 and "核对方式「看情况」不在枚举内" in out, f"exit={code} out={out[:300]}")
+    dq.write_text(sub(good_dq, "| 负偏离 | 自动 |", "| 偏离情况 | 自动 |"), encoding="utf-8")
+    code, out = cw("--work", ws, "--analysis")
+    check("C21i 自检项不在枚举内被拦下",
+          code == 1 and "自检项「偏离情况」不在枚举内" in out, f"exit={code} out={out[:300]}")
+    dq.write_text(good_dq, encoding="utf-8")
+    st.write_text(sub(good_st, "| 最高限价 | 2000000 元 |", "| 项目规模 | 2000000 元 |"), encoding="utf-8")
+    code, out = cw("--work", ws, "--analysis")
+    check("C21j 自检项「报价上限」要的参数在 structure.md 里没有（键改名）被拦下",
+          code == 1 and "DQ-02" in out and "自检项「报价上限」要的参数在 structure.md 里没有" in out,
+          f"exit={code} out={out[:300]}")
+    # 键名写法不固定也认得出（真实登记表写「预算金额」「磋商响应文件有效期」）：不拦
+    st.write_text(sub(sub(good_st, "| 最高限价 | 2000000 元 |", "| 预算金额 | 2000000 元 |"),
+                      "| 响应有效期 | 90 天 |", "| 磋商响应文件有效期 | 90 天 |"), encoding="utf-8")
+    code, out = cw("--work", ws, "--analysis")
+    check("C21j2 参数键按别名也认（预算金额／磋商响应文件有效期）——不误拦",
+          code == 0 and "要的参数" not in out, f"exit={code} out={out[:300]}")
+    st.write_text(sub(good_st, "| 响应有效期 | 90 天 |", "| 服务期限 | 90 天 |"), encoding="utf-8")
+    code, out = cw("--work", ws, "--analysis")
+    check("C21j3 自检项「响应有效期」要的参数在 structure.md 里没有被拦下",
+          code == 1 and "DQ-01" in out and "自检项「响应有效期」要的参数在 structure.md 里没有" in out,
+          f"exit={code} out={out[:300]}")
+    st.write_text(good_st, encoding="utf-8")
+    code, out = cw("--work", ws, "--analysis")
+    check("C21k 全部改回后分析校验回到通过", code == 0 and "[校验通过]" in out, f"exit={code} out={out[:300]}")
+
+    # ---- C22 目录落点对账（--outline）：评分项要有节点挂它、方案章的每个要点词组要在这一章的
+    #      子树里找到含原词的标题（换了说法、挂到别的评分项下都拦）、不设落点的行不要求；文件内
+    #      核对的废标条款要有落点（递交前自检按落点取数），递交动作／无关的不进「未引用」提示 ----
+    ol = ws / "outline" / "tender-response-docs.md"
+    good_ol = ol.read_text(encoding="utf-8")
+    code, out = cw("--work", ws, "--outline")
+    check("C22a 评分驱动的三层目录通过来源对账（每个要点原词一节；不设落点的成交规则、递交动作与无关的"
+          "废标条款都不要求落点、不进未引用提示）",
+          code == 0 and "[校验通过]" in out and "SCORE-05" not in out and "未被任何目录节点引用" not in out,
+          f"exit={code} out={out[:400]}")
+    ol.write_text(good_ol.replace(" :: SCORE-03", ""), encoding="utf-8")
+    code, out = cw("--work", ws, "--outline")
+    check("C22b 评分项在目录里没有落点被拦下（带分值与落点形态、给两条正路）",
+          code == 1 and "评分项 SCORE-03「售后服务方案」（15 分，落点形态=方案章）在目录里没有落点" in out
+          and "SCORE-03；确属不设章节的说明行，落点形态改「不设落点」" in out,
+          f"exit={code} out={out[:400]}")
+    ol.write_text(good_ol.replace("数据加密处理", "数据加密机制"), encoding="utf-8")
+    code, out = cw("--work", ws, "--outline")
+    check("C22c 要点节名换了说法被拦下，并点名最接近的那一节、指路「原词在前」",
+          code == 1 and "SCORE-02「数据安全保障方案」的要点「数据加密处理」在这一章下没有含原词的标题"
+          "（最接近的是「数据加密机制」）" in out
+          and "把节名改成原词在前：「数据加密处理（补充）」，或另加一节「数据加密处理」" in out,
+          f"exit={code} out={out[:400]}")
+    ol.write_text(sub(good_ol, "  - 数据加密处理\n", ""), encoding="utf-8")
+    code, out = cw("--work", ws, "--outline")
+    check("C22c2 要点整节没有：拦下并指路在那一章下加一节",
+          code == 1 and "的要点「数据加密处理」在目录里找不到含原词的标题——"
+          "在「数据安全保障方案」这一章下加一节（节名「数据加密处理」或「数据加密处理（补充）」）" in out,
+          f"exit={code} out={out[:400]}")
+    ol.write_text(good_ol.replace("数据加密处理", "数据加密处理（含密钥管理）"), encoding="utf-8")
+    code, out = cw("--work", ws, "--outline")
+    check("C22d 原词在前、后面补说明的节名放行", code == 0 and "[校验通过]" in out,
+          f"exit={code} out={out[:400]}")
+    moved = sub(good_ol, "  - 服务响应时效\n", "")
+    moved = sub(moved, "  - 报文数据完整性保护\n", "  - 报文数据完整性保护\n  - 服务响应时效\n")
+    ol.write_text(moved, encoding="utf-8")
+    code, out = cw("--work", ws, "--outline")
+    check("C22e 要点挂到别的评分项章下被拦下（真实回放：培训实施方案挂错评分项；点名挪章，不让再加一节）",
+          code == 1 and "SCORE-03「售后服务方案」的要点「服务响应时效」挂在了别的章下（服务响应时效）" in out
+          and "挪到「售后服务方案」这一章下" in out and "加一节" not in out,
+          f"exit={code} out={out[:400]}")
+    ol.write_text(sub(good_ol, "TPL-03, DQ-06", "TPL-03"), encoding="utf-8")
+    code, out = cw("--work", ws, "--outline")
+    check("C22f 文件内人工核对的废标条款没有节点挂它被拦下",
+          code == 1 and "废标条款 DQ-06「未按规定格式、内容和要求编制」标了文件内人工核对，但目录里没有节点挂它" in out,
+          f"exit={code} out={out[:400]}")
+    ol.write_text(sub(good_ol, "MAND-02, DQ-01", "MAND-02"), encoding="utf-8")
+    code, out = cw("--work", ws, "--outline")
+    check("C22g 自动核对的废标条款没有节点挂它被拦下",
+          code == 1 and "废标条款 DQ-01「响应文件有效期不足」标了自动核对，但目录里没有节点挂它" in out,
+          f"exit={code} out={out[:400]}")
+    ol.write_text(good_ol, encoding="utf-8")
+    code, out = cw("--work", ws, "--outline")
+    check("C22h 改回后目录对账回到通过", code == 0 and "[校验通过]" in out, f"exit={code} out={out[:400]}")
+
+    # ---- C23 派发批次带评分：分值／落点形态／评分要点／满分档／逐要点词组进要求清单，本节要点单列
+    #      并写明正文保持干净；内部编号不出现；评审台页面数据带上新列、图例认废标徽章 ----
+    d23 = WORK / "dispatch-c23"
+    code, out = _run(BD, "--work", ws, "--sections", "数据加密处理,响应函,营业执照复印件", "--out", d23)
+    b23 = next(d23.glob("批次-*.md"), None) if d23.is_dir() else None
+    txt23 = b23.read_text(encoding="utf-8") if b23 else ""
+    gen23 = txt23.split("写作纪律（完整方法论已内联")[0]
+    blk = gen23.split("【第 1 节：数据加密处理】")[1].split("【第 2 节")[0] if "【第 1 节" in gen23 else ""
+    check("C23a 批次里评分依据带分值、落点形态、评分要点、满分档、逐要点词组",
+          code == 0 and "评分项「数据安全保障方案」：30 分，落点形态=方案章" in blk
+          and "评分要点：" + fx.SCORING_TEXT["数据安全"] in blk
+          and "满分档：方案完整、措施具体、可操作性强的得 25-30 分" in blk
+          and "要点拆分（每个要点一节，节名用要点原词）：数据加密处理｜身份鉴别与访问控制｜报文数据完整性保护" in blk,
+          f"exit={code} blk={blk[:300]}")
+    check("C23b 本节对应的评分要点点名，正文保持干净的要求随批次下发",
+          "本节对应的评分要点：「数据加密处理」（评分项「数据安全保障方案」）" in blk
+          and "不写「完全满足」、不出现评分表／评分标准字样" in blk, blk[-400:])
+    check("C23c 非要点节不印「本节对应的评分要点」、格式件节的备注原文照带",
+          "本节对应的评分要点" not in gen23.split("【第 2 节")[1]
+          and "有效期按登记表「响应有效期」写" in gen23 and "【缺：营业执照复印件扫描件】" in gen23,
+          gen23[-600:])
+    check("C23d 批次的生成部分不出现内部编号", not re.search(r"\b(?:MAND|TPL|REQ|SCORE|DQ)-\d{2}\b", gen23),
+          gen23[:200])
+    code, out = _run(BR, "--work", ws, "--pages", "all")
+    wb_html = (ws / "review" / "评审台.html").read_text(encoding="utf-8")
+    rp_html = (ws / "review" / "招标文件分析报告.html").read_text(encoding="utf-8") \
+        if (ws / "review" / "招标文件分析报告.html").is_file() else ""
+    check("C23e 评审台页面：数据带落点形态与要点拆分、废标条款进登记表、图例与徽章认「废标」",
+          code == 0 and '"carrier": "方案章"' in wb_html and '"split": ["数据加密处理"' in wb_html
+          and '"DQ-01": {' in wb_html and "红框＝废标条款" in wb_html and "DQ: \"废标 \"" in wb_html
+          and (not rp_html or ("function scoreExtra" in rp_html and '"carrier": "不设落点"' in rp_html)),
+          f"exit={code} report={bool(rp_html)} {out[:200]}")
+
+    # ---- C24–C26：带节文件的评分驱动工作区（节文件、批注、格式件 copy-from 都真跑命令建出来）----
+    sb = fx.seed_scoring(WORK / "w-scoring-body")
+    wb, bb = sb["work"], sb["base"]
+    secs = fx.build_scoring_sections(bb, sb, fill_index=False)      # 索引表只拷未填（C25 起始态）
+    seq = [0]
+
+    def rewrite(name, blocks) -> None:
+        seq[0] += 1
+        code_r, out_r = tk("create", wb / "body" / f"{name}.docx", "--title", name, "--body",
+                           body(f"sc-rewrite-{seq[0]}", blocks), "--replace")
+        assert code_r == 0, out_r
+
+    def fill(cells) -> None:
+        for cell, val in cells:
+            code_r, out_r = tk("revise", secs["评分索引表"], "--cell", cell, "--text", val)
+            assert code_r == 0, out_r
+
+    def gcheck(js: Path | None = None):
+        code_g, out_g = cw("--work", wb, "--old-names", "旧公司名", *([ "--json", js] if js else []))
+        return code_g, out_g, (json.loads(js.read_text(encoding="utf-8")) if js and js.is_file() else {})
+
+    def blocks_of(name):
+        return fx.SCORING_BODIES[name]()
+
+    # C24 篇幅跟分值走
+    code, out, _ = gcheck()
+    check("C24a 篇幅跟分值走：同是方案章，每分字数不到其他项中位数一半的被点名，厚的不点名",
+          "评分项「售后服务方案」（15 分）篇幅偏薄：合计" in out
+          and "「数据安全保障方案」（30 分）篇幅偏薄" not in out, out[-600:])
+    check("C25a 评分索引表没填：缺行与空页码各给提示（带可直接 revise 的格坐标）",
+          "评分索引表 缺 4 个评分项的行：价格分、数据安全保障方案、售后服务方案、企业资质" in out
+          and "另有 4 行页码为空（T1R2C3、T1R3C3、T1R4C3、T1R5C3）" in out, out[-600:])
+    rewrite("现场支持安排", blocks_of("现场支持安排") + [{"text": LONG_TEXT}])
+    code, out, _ = gcheck()
+    check("C24b 篇幅补齐后不再点名", "篇幅偏薄" not in out, out[-600:])
+    check("C24c 证据件评分项的落点节没料（壳节＋缺料批注）点名「这项分拿不到」，不进红灯",
+          "评分项「企业资质」（证据件，10 分）：「企业资质证书」没有扫描件，节内批注写着缺料"
+          "——这项分拿不到" in out and "SCORE-04" not in "\n".join(l for l in out.splitlines() if l.startswith("  🔴")),
+          out[:1500])
+    hints24 = [l for l in out.splitlines() if "篇幅偏薄" in l or "这项分拿不到" in l]
+    check("C24d 篇幅与证据件提示不带内部编号（模型会把提示行转述进收尾汇报——D08 真跑转述过「SCORE-03，15 分」）",
+          hints24 and not any(re.search(r"\b(?:SCORE|MAND|TPL|REQ|DQ)-\d+", l) for l in hints24), str(hints24)[:400])
+    fill([("T1R2C2", "数据安全保障方案"), ("T1R2C3", "3"), ("T1R3C2", "售后服务方案"), ("T1R3C3", "5"),
+          ("T1R4C2", "企业资质"), ("T1R5C2", "价格分"), ("T1R5C3", "9")])
+    code, out, _ = gcheck()
+    check("C25b 评分项都补了行、只差一个页码：只点名那一格",
+          "评分索引表 1 个评分项的页码为空：企业资质（T1R4C3）" in out and "评分索引表 缺" not in out
+          and "另有" not in out, out[-600:])
+    fill([("T1R4C3", "7")])
+    code, out, _ = gcheck()
+    check("C25c 索引表填齐后不再提示", "评分索引表 缺" not in out and "页码为空" not in out, out[-600:])
+
+    # C26 递交前自检
+    js26 = WORK / "c26-result.json"
+    code, out, j26 = gcheck(js26)
+    pre = j26.get("preflight") or {}
+    check("C26a 必交件还是没料的壳＝红灯（退出码 1、块在提示行之前、结论行带红灯数、指令句改口）",
+          code == 1 and "〔递交前自检〕红灯 1／读不出 0／通过 4／人工核对 3 项" in out
+          and "🔴 废标条款 04「未提供营业执照复印件」：「营业执照复印件」还是没料的壳（贴入位还在）——后果：响应文件无效" in out
+          and "[校验未通过] 共 1 处问题（其中递交前自检红灯 1 处）" in out
+          and "[G6 指令] 递交前自检有 1 处红灯" in out
+          and out.find("〔递交前自检〕") < out.find("⚠️"), out[-900:])
+    check("C26b 人工核对清单：文件内人工与递交动作的条款原样列出（盖章、密封两条都在，无关的不列）",
+          "- 废标条款 06「未按规定格式、内容和要求编制」——人工核对（文件内）：响应文件未按格式件填写、签字、盖章；后果：响应文件无效" in out
+          and "- 废标条款 07「未按规定密封、签署、盖章」——人工核对（递交时）：密封、签章不合要求；后果：采购人拒收" in out
+          and "废标条款 08「逾期送达」——人工核对（递交时）" in out and "废标条款 09" not in out, out[:1200])
+    check("C26c 格式件空格提示（其他资信资料拷了原件没填，坐标可直接 revise）",
+          "⚠️ 〔递交前自检·格式件空格〕其他资信资料：原件里留空、成品里还空着 2 格（T1R1C2、T1R2C3）" in out,
+          out[:1200])
+    blk = [ln for ln in out.splitlines() if ln.lstrip().startswith(("🔴 ", "- 废标条款"))]
+    check("C26m 自检块与 JSON 自检明细不带内部编号（收尾汇报按设计原样置顶——D08 真跑：模型把 DQ-06 原样贴给了用户）",
+          blk and not any("DQ-" in ln for ln in blk)
+          and not any("DQ-" in m for k in ("red", "unreadable", "passed", "manual") for m in pre.get(k) or []),
+          f"{blk[:2]} | {str(pre)[:300]}")
+    check("C26d --json 带 preflight 明细（红灯点名该节、通过项、人工清单），红灯同时进 issues",
+          len(pre.get("red") or []) == 1 and "营业执照复印件" in pre["red"][0]
+          and len(pre.get("passed") or []) == 4 and len(pre.get("manual") or []) == 3
+          and any("〔递交前自检·红灯〕" in i for i in j26.get("issues") or []), str(pre)[:400])
+    letter = blocks_of("响应函")
+    letter[3] = {"text": "投标人自愿按照招标文件的全部要求参加投标，响应文件有效期自提交截止之日起 30 天。"}
+    rewrite("响应函", letter)
+    quote = blocks_of("报价一览表")
+    quote[2] = {"text": "磋商总价：2500000 元（含税），大写：贰佰伍拾万元整。"}
+    quote[3]["rows"] = [["1", "数据标注服务", "5", "500000", "2500000"], ["合计", "", "", "", "2500000"]]
+    rewrite("报价一览表", quote)
+    dev = blocks_of("偏离表")
+    dev[0]["rows"][0][2:] = ["合同签订之日起 100 日历天完成交付并通过验收", "负偏离"]
+    rewrite("偏离表", dev)
+    code, out, _ = gcheck()
+    check("C26e 有效期写 30 天（招标要求 90 天）＝红灯，带条款后果",
+          "废标条款 01「响应文件有效期不足」：响应有效期写的是 30 天，招标要求不少于 90 天——后果：响应文件无效" in out,
+          out[-900:])
+    check("C26f 报价超过最高限价＝红灯", "废标条款 02「报价超过最高限价」：报价 2,500,000 元，超过最高限价 2,000,000 元" in out,
+          out[-900:])
+    check("C26g 偏离表一行负偏离（条款零容忍）＝红灯",
+          "废标条款 03「采购需求出现负偏离」：偏离表里有 1 行负偏离（第 1 张表第 2 行「负偏离」）" in out, out[-900:])
+    check("C26h 四处红灯：结论行与指令句报 4 处", "（其中递交前自检红灯 4 处）" in out and "递交前自检有 4 处红灯" in out,
+          out[-900:])
+    dqf = wb / "analysis" / "disqualification.md"
+    good_dqf = dqf.read_text(encoding="utf-8")
+    dqf.write_text(sub(good_dqf, "偏离表出现任一负偏离（零容忍）", "偏离表出现负偏离达 3 项"), encoding="utf-8")
+    code, out, j = gcheck(js26)
+    check("C26i 条款写明「达 3 项」时 1 行负偏离不算红灯（通过项里点明负偏离 1 行，不装作没有）",
+          any("废标条款 03" in p and "负偏离 1 行（负偏离达 3 项即触犯）" in p
+                            for p in (j.get("preflight") or {}).get("passed") or []), str(j.get("preflight"))[:400])
+    dqf.write_text(good_dqf, encoding="utf-8")
+    rewrite("报价一览表", [{"text": f"项目名称：{fx.PROJECT}"}, {"text": f"投标人：{fx.VENDOR}"},
+                           {"type": "table", "caption": "分项报价表",
+                            "header": ["序号", "标的名称", "数量", "单价（元）", "合价（元）"],
+                            "rows": [["1", "数据标注服务", "", "", ""], ["合计", "", "", "", ""]]}])
+    code, out, j = gcheck(js26)
+    pre = j.get("preflight") or {}
+    check("C26j 报价表金额格全空：空格是红灯、报价上限读不出（进提示行，不装作核过）",
+          any("废标条款 05" in r and "报价表有 1 处该填的格空着" in r for r in pre.get("red") or [])
+          and any("废标条款 02" in u and "没读出总价" in u for u in pre.get("unreadable") or [])
+          and "⚠️ 〔递交前自检·读不出〕废标条款 02" in out and "〔递交前自检〕红灯 4／读不出 1／通过 0" in out,
+          f"{out[:700]} | {str(pre)[:300]}")
+    (wb / "body" / "响应函.docx").unlink()
+    (wb / "body" / "营业执照复印件.docx").unlink()
+    code, out, j = gcheck(js26)
+    pre = j.get("preflight") or {}
+    check("C26k 删了节文件：必交件红灯、自动核对的条款读不出（各有点名）",
+          any("废标条款 04" in r and "必交件在目录里有节点但没有节文件" in r for r in pre.get("red") or [])
+          and any("废标条款 01" in u and "目录里没有承接它的节文件" in u for u in pre.get("unreadable") or []),
+          str(pre)[:500])
+    rewrite("响应函", blocks_of("响应函"))
+    rewrite("报价一览表", blocks_of("报价一览表"))
+    rewrite("偏离表", blocks_of("偏离表"))
+    rewrite("营业执照复印件", blocks_of("营业执照复印件"))
+    png = WORK / "license.png"
+    fx._make_cert_png(png)
+    lic = wb / "body" / "营业执照复印件.docx"
+    for step in (("image", lic, "--img", png), ("revise", lic, "--para", "P2", "--mode", "delete")):
+        code_s, out_s = tk(*step)
+        assert code_s == 0, out_s
+    fx.patch_guide_note(wb, fx.LICENSE, "物理附件：【资料】营业执照复印件（用户提供的图片 license.png），已贴图")
+    code, out, j = gcheck(js26)
+    check("C26l 全部处理完：零红灯、五项通过，指令句回到常规 G6",
+          code == 0 and "〔递交前自检〕红灯 0／读不出 0／通过 5／人工核对 3 项" in out
+          and "[G6 指令] 校验跑完直接进第七步合册" in out and "递交前自检有" not in out
+          and len((j.get("preflight") or {}).get("passed") or []) == 5, out[-900:])
+
+    # ---- C27 阴性对照：登记表是旧形态（基线工作区）——评分线、递交前自检、派发展开一概不出现 ----
+    marks = ("〔递交前自检〕", "篇幅偏薄", "评分索引表 缺", "页码为空", "格式件空格", "落点形态", "评分对账")
+    outs27 = {"analysis": cw("--work", work, "--analysis"), "outline": cw("--work", work, "--outline")}
+    js27 = WORK / "c27-result.json"
+    outs27["global"] = cw("--work", work, "--old-names", "旧公司名", "--json", js27)
+    check("C27a 旧形态登记表：分析／目录／全局三种校验的回显都不出现新内容",
+          all(not any(m in o for m in marks) for _, o in outs27.values())
+          and outs27["global"][0] == 0,      # 基线的分析／目录本就有旧问题（缺 coverage 标题、MAND-01 悬空），只看有没有新内容
+          " | ".join(f"{k}:{o[-160:]}" for k, (_, o) in outs27.items()))
+    check("C27b 旧形态的校验结果 JSON 没有 preflight 键",
+          js27.is_file() and "preflight" not in json.loads(js27.read_text(encoding="utf-8")),
+          js27.read_text(encoding="utf-8")[:200] if js27.is_file() else "没落盘")
+    d27 = WORK / "dispatch-c27"
+    code, out = _run(BD, "--work", work, "--sections", "评分索引表,其他资信资料", "--out", d27)
+    b27 = next(d27.glob("批次-*.md"), None)
+    t27 = (b27.read_text(encoding="utf-8").split("写作纪律（完整方法论已内联")[0] if b27 else "")
+    check("C27c 旧形态的批次提示词照旧：评分依据只有评分项名与出处",
+          code == 0 and "落点形态=" not in t27 and "本节对应的评分要点" not in t27
+          and "评分项「" not in t27 and "废标条款（触犯即出局）" not in t27
+          and "MAND/TPL/REQ/SCORE 内部编号（要求" in t27 and "/DQ 内部编号" not in t27, t27[:400])
 
     print(f"\n=== chain_smoke：PASS {len(PASS)} / FAIL {len(FAIL)}（工作区 {WORK}）===")
     for f in FAIL:

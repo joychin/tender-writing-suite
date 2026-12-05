@@ -183,7 +183,11 @@ def seed_variant(case_dir: Path, spec: dict) -> Path:
     post_g3   = G3 刚确认（解析/登记表/目录树/评审台在，指引与承诺还没写，不能替模型写）；
     stage5    = 第五步就位（指引/承诺在、面板已首开）；
     supplement = 第一版整本已交付 + 一个没料的附件壳节 + 用户补发的证书图（交付后补发
-    材料的场景，D04）。patches 造场景（格式件重排的诱惑、报价悬空）。返回 work 目录。"""
+    材料的场景，D04）；
+    post_g2_scoring = 评分驱动形态、分析已确认、目录还没出（D06：目录由模型按评分表铺）；
+    scoring = 评分驱动形态的第五步就位（D07：写一个要点节）；
+    scoring_body = 评分驱动形态、节文件已由夹具建齐（skip_sections 列出不建的，D08）。
+    patches 造场景（格式件重排的诱惑、报价悬空）。返回 work 目录。"""
     sys.path.insert(0, str(ROOT / "tests"))
     import chain_fixture as fx
     base = spec.get("base", "stage5")
@@ -197,6 +201,15 @@ def seed_variant(case_dir: Path, spec: dict) -> Path:
         fx.open_panel(s["work"])
     elif base == "supplement":
         s = fx.seed_supplement(case_dir)
+    elif base == "post_g2_scoring":
+        s = fx.seed_scoring(case_dir, stage="post_g2")
+        fx.build_pages(s["work"])
+    elif base == "scoring":
+        s = fx.seed_scoring(case_dir)
+        fx.open_panel(s["work"])
+    elif base == "scoring_body":
+        s = fx.seed_scoring(case_dir)
+        fx.build_scoring_sections(case_dir, s, skip=tuple(spec.get("skip_sections", ())))
     else:
         raise ValueError(f"未知预置形态：{base}")
     for section, note in (spec.get("guide_notes") or {}).items():
@@ -233,6 +246,24 @@ def eval_assert(a: dict, case_dir: Path, env: dict) -> tuple[bool, str]:
               and all(c in out for c in a.get("contains", []))
               and all(c not in out for c in a.get("not_contains", [])))
         return ok, f"exit={r.returncode} {out[:220]}"
+    if t == "json_has":
+        # JSON 产物里某个键（点号分级，如 preflight.red）的值（列表逐项）含／不含指定文字
+        path = case_dir / a["path"]
+        if not path.is_file():
+            return False, f"{a['path']} 不存在（结果没落盘）"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            return False, f"{a['path']} 不是合法 JSON（{type(exc).__name__}）"
+        cur = data
+        for part in a["key"].split("."):
+            if not isinstance(cur, dict) or part not in cur:
+                return False, f"结果里没有 {a['key']}"
+            cur = cur[part]
+        items = [str(x) for x in (cur if isinstance(cur, list) else [cur])]
+        bad = [f"{a['key']} 里没有「{c}」" for c in a.get("contains", []) if not any(c in x for x in items)]
+        bad += [f"{a['key']} 里出现了「{c}」" for c in a.get("not_contains", []) if any(c in x for x in items)]
+        return not bad, "；".join(bad)
     if t == "text_file":
         path = case_dir / a["path"]
         if not path.is_file():

@@ -13,7 +13,7 @@ examples_en:
   - "Analyze this tender document and list the disqualification risks"
   - "Turn the scoring criteria and eligibility thresholds into tables"
   - "Plan the bid response outline for this project"
-version: 2.7.3
+version: 2.8.0
 author: 灵燕智能
 ---
 
@@ -98,11 +98,13 @@ author: 灵燕智能
    明确说「你定/按你的判断」时才按最合理方案先行并声明理由。
 2. **目录初稿**（@references/outline-generate.md + @references/outline-annotation.md）：
    每响应文件补全 `## 目录`、`## 来源标注`、`## 目录说明` 三段；来源 ID 只引用
-   analysis 已有编号；树首固定 `- 封面`，其后 `- 目录`（合册机械生成）。
+   analysis 已有编号；树首固定 `- 封面`，其后 `- 目录`（合册机械生成）；骨架按
+   评分表铺——评分项各成一章、要点拆分里每个要点一节、节名用原词。
 3. **三道清理**（@references/outline-cleanup.md，①查漏补缺 → ②评分对齐 →
    ③走查定稿；无对应输入跳过并声明）；清理后跑
    `python3 tender-writing/scripts/check_writing.py --outline`
-   对账（悬空/未引用来源 ID）。
+   对账（悬空/未引用来源 ID；评分项与每个要点的落点、废标条款的落点），点名了
+   先改树。
 4. **G3 门（评审台首建）**：先起服务
    `python3 tender-review/scripts/serve_review.py --work work`（用宿主的后台任务
    机制在单独一次工具调用里起），下一次工具调用再跑
